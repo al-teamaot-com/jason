@@ -82,9 +82,9 @@ def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
     require(origin == reviewed_origin, "ORIGIN_NOT_EXACTLY_REVIEWED")
     require(bool(excluded_origins) and all(_origin(x) != host for x in excluded_origins),
             "PRODUCTION_ORIGIN_FORBIDDEN")
-    require(set(config) == {"home", "application", "thumbprint", "account",
-                            "clients", "approved", "start", "end"},
-            "PILOT_CONFIG_FIELDS")
+    fields = {"home", "application", "thumbprint", "account", "clients", "approved", "start", "end"}
+    require(set(config) == fields or (set(config) == fields | {"openbao_transport"}
+            and config["openbao_transport"] == BAO_RELAY_PROFILE), "PILOT_CONFIG_FIELDS")
     _uuid(config["home"])
     _uuid(config["application"])
     thumbprint = config["thumbprint"]
@@ -145,6 +145,15 @@ CONTAINER = "jason-graph-usercount-preprod"
 NETWORK = CONTAINER
 POLICY_DIR = "/etc/jason-owner-release/coordinated-readback"
 SECRET_ROOT = "/run/jason-preprod-secrets/openbao"
+BAO_RELAY_PROFILE = "root-unix-relay-v1"
+BAO_RELAY_ORIGIN = "http://127.0.0.1:8200"
+BAO_LOGIN = "/v1/auth/approle/login"
+BAO_READ = "/v1/secret/data/connectors/microsoft-graph/preproduction/group-read"
+BAO_REVOKE = "/v1/auth/token/revoke-self"
+BAO_MAX_FRAME = 65536
+# Linux asm-generic/socket.h SO_PEERPIDFD (kernel >=6.5); Python may
+# not yet export the constant. No PID-only fallback is permitted.
+BAO_SO_PEERPIDFD = 77
 
 
 def microsoft_hosts(pins):
@@ -177,7 +186,7 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
     from hashlib import sha256
 
     require(type(launch) is dict and launch == reviewed_launch
-            and set(launch) - {"microsoft_ipv4"} == {"image", "bind_ipv4", "port", "openbao_url",
+            and set(launch) - {"microsoft_ipv4", "openbao_transport"} == {"image", "bind_ipv4", "port", "openbao_url",
                                 "oauth_scope", "network", "runtime_config_sha256",
                                 "identity_boundary_sha256", "engine_sha256"},
             "EXACT_REVIEWED_RUNTIME_REQUIRED")
@@ -209,6 +218,9 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
     require(type(launch["port"]) is int and 1024 <= launch["port"] <= 65535,
             "ISOLATED_PORT_REQUIRED")
     require(launch["network"] == NETWORK, "DEDICATED_NETWORK_REQUIRED")
+    relay = "openbao_transport" in launch or "openbao_transport" in cfg
+    require(not relay or (launch.get("openbao_transport") == cfg.get("openbao_transport") == BAO_RELAY_PROFILE
+                          and launch["openbao_url"] == BAO_RELAY_ORIGIN), "EXACT_ISOLATED_BAO_RELAY")
     bao = urlsplit(launch["openbao_url"])
     require(bao.scheme in ("http", "https") and bao.hostname
             and bao.username is None and bao.password is None
@@ -271,6 +283,8 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
         "requires_verified_tls_route": True,
         "requires_host_enforced_expiry": True,
     }
+    if relay:
+        manifest["openbao_transport"] = BAO_RELAY_PROFILE
     if "microsoft_ipv4" in launch:
         microsoft_hosts(launch["microsoft_ipv4"])
         manifest["microsoft_ipv4"] = launch["microsoft_ipv4"]
@@ -422,7 +436,10 @@ def profile(plan):
     return ReviewedNativeProfile(
         COMPONENT, cfg["policy_digest"], "Launch exact isolated partner pilot",
         "One bounded read-only isolated Graph pilot, with exact "
-        "engine, image, private relay bind, dedicated mounts and expiry. Scope=" + plan.digest,
+        "engine, image, private relay bind, dedicated mounts and expiry."
+        + (" One exact startup AppRole Unix relay to host loopback, no provider proxy."
+           if plan.manifest.get("openbao_transport") == BAO_RELAY_PROFILE else "")
+        + " Scope=" + plan.digest,
         "No production mount, provider write, standing credential, service restart "
         "or another container. On failure or expiry remove only the verified "
         "one-use pilot container bearing the original signed claim.",
@@ -475,6 +492,8 @@ def fixed_launch_argv(plan, reference, now):
                       "JASON_OPENBAO_URL"} and env["JASON_AOT_ADMIN_APPROVER_PROFILE"] == "jason-owner-v1"
          and all(isinstance(v, str) and "\x00" not in v and "\n" not in v for v in env.values()),
          "EXACT_ISOLATED_ENVIRONMENT")
+    need("openbao_transport" not in m or (m["openbao_transport"] == BAO_RELAY_PROFILE
+         and env["JASON_OPENBAO_URL"] == BAO_RELAY_ORIGIN), "EXACT_BAO_RELAY_MANIFEST")
     import ipaddress
     origin = env["JASON_MCP_OAUTH_ISSUER_URL"].removesuffix("/")
     _origin(origin)
@@ -696,7 +715,7 @@ class ExactDockerLease:
              "EXACT_CONTAINER_ID")
         return ids
 
-    def _owned_id(self, identity, *, verify_binding=False):
+    def _owned_id(self, identity, *, verify_binding=False, return_row=False):
         result = self._call(self.PREFIX + ("container", "inspect", identity), 15)
         need(result.returncode == 0 and len(result.stdout) <= 262144,
              "CONTAINER_INSPECT_READBACK")
@@ -733,7 +752,7 @@ class ExactDockerLease:
                  and (not row.get("State", {}).get("Running") or
                       row.get("NetworkSettings", {}).get("Ports") == binding),
                  "EXACT_CONTAINER_PUBLISHED_BINDING")
-        return identity
+        return row if return_row else identity
 
     def run(self, now):
         """Run one foreground container with a host timeout and local cutoff."""
@@ -780,6 +799,8 @@ HOST_REVIEW = ROOT_CONFIG / "partner-launch-review.json"
 STATE_ROOT = RUNTIME_ROOT / "runtime-state"
 BOUNDARY_DB = STATE_ROOT / "authority" / "client-boundaries.sqlite3"
 GRAPH_PROJECTION = RUNTIME_ROOT / "runtime-projection" / "microsoft-group-read"
+BAO_LIFECYCLE_SOURCE = RUNTIME_ROOT / "openbao" / "microsoft-graph-group-read"
+BAO_RELAY_SOCKET = STATE_ROOT / "partner-openbao.sock"
 
 
 def network_fingerprint(row):
@@ -846,6 +867,286 @@ def plan_from_reviewed_scope(scope, policy, native_config):
          for x in (plan.source_sha, plan.reviewed_sha, plan.rollback_sha))
          and plan.source_sha != plan.rollback_sha, "EXACT_RETAINED_SCOPE")
     return plan
+
+
+def _bao_relay_json(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            need(key not in result, "BAO_RELAY_DUPLICATE_FIELD")
+            result[key] = value
+        return result
+    try:
+        return json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, UnicodeError):
+        raise PermissionError("BAO_RELAY_INVALID_JSON") from None
+
+
+def _bao_relay_timeout(peer, deadline):
+    import time
+    remaining = deadline - time.monotonic()
+    need(remaining > 0, "BAO_RELAY_EXPIRED")
+    peer.settimeout(min(remaining, 25.0))
+
+
+def _bao_relay_recv(peer, deadline):
+    import struct
+    def get(size):
+        result = bytearray()
+        while len(result) < size:
+            _bao_relay_timeout(peer, deadline)
+            value = peer.recv(size - len(result))
+            need(value, "BAO_RELAY_DISCONNECTED")
+            result.extend(value)
+        return bytes(result)
+    length = struct.unpack("!I", get(4))[0]
+    need(0 < length <= BAO_MAX_FRAME, "BAO_RELAY_FRAME_BOUND")
+    return _bao_relay_json(get(length))
+
+
+def _bao_relay_send(peer, deadline, value):
+    import struct
+    raw = canonical(value)
+    need(0 < len(raw) <= BAO_MAX_FRAME, "BAO_RELAY_FRAME_BOUND")
+    _bao_relay_timeout(peer, deadline)
+    peer.sendall(struct.pack("!I", len(raw)) + raw)
+
+
+def _bao_deadline(deadline):
+    import time
+    left = deadline - time.monotonic()
+    need(left > 0, "BAO_RELAY_EXPIRED")
+    return left
+
+
+def _bao_relay_http(path, method, payload, token, *, deadline):
+    """Fixed local HTTP with total send/header/body deadlines and byte bounds."""
+    import http.client, io, socket, time
+    need((path, method) in ((BAO_LOGIN, "POST"), (BAO_READ, "GET"), (BAO_REVOKE, "POST")),
+         "BAO_RELAY_FIXED_REQUEST")
+    if path == BAO_LOGIN:
+        need(token is None and type(payload) is dict and set(payload) == {"role_id", "secret_id"}
+             and all(_bao_relay_token(value) for value in payload.values()), "BAO_RELAY_FIXED_LOGIN")
+    else:
+        need(payload is None and _bao_relay_token(token), "BAO_RELAY_FIXED_TOKEN")
+    body = canonical(payload) if payload is not None else b""
+    headers = ["Host: 127.0.0.1:8200", "Accept: application/json", "Connection: close",
+               "Content-Length: " + str(len(body))]
+    if payload is not None:
+        headers.append("Content-Type: application/json")
+    if token is not None:
+        headers.append("X-Vault-Token: " + token)
+    request = ("\r\n".join([method + " " + path + " HTTP/1.1", *headers, "", ""])).encode("ascii") + body
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as channel:
+            channel.settimeout(min(5.0, _bao_deadline(deadline)))
+            channel.connect(("127.0.0.1", 8200))
+            channel.settimeout(min(5.0, _bao_deadline(deadline)))
+            started = time.monotonic()
+            channel.sendall(request)
+            # An already-dispatched login alone may collect its response for a
+            # bounded cleanup grace after cutoff, solely to learn/revoke the
+            # issued token. No second request is allowed on this connection.
+            response_deadline = min(started + 10, deadline + (5 if path == BAO_LOGIN else 0))
+            class BoundedReader(io.RawIOBase):
+                budget = 16384
+                received = 0
+                def readable(self):
+                    return True
+                def readinto(self, buf):
+                    allowed = min(len(buf), self.budget - self.received)
+                    need(allowed > 0, "BAO_RELAY_HTTP_HEADER_OR_BODY_BOUND")
+                    channel.settimeout(min(5.0, _bao_deadline(response_deadline)))
+                    count = channel.recv_into(buf, allowed)
+                    self.received += count
+                    return count
+            reader = BoundedReader()
+            class ResponsePort:
+                def makefile(self, mode):
+                    need(mode == "rb", "BAO_RELAY_HTTP_MODE")
+                    return io.BufferedReader(reader)
+            with http.client.HTTPResponse(ResponsePort(), method=method) as response:
+                response.begin()
+                # Standard HTTP parser handles framing; readinto enforces a
+                # total deadline even for a slow-trickling line or chunk.
+                reader.budget += BAO_MAX_FRAME
+                raw = response.read(BAO_MAX_FRAME + 1)
+                need(len(raw) <= BAO_MAX_FRAME, "BAO_RELAY_HTTP_BOUND")
+                status = response.status
+                if not 200 <= status < 300:
+                    return status, None
+                return status, _bao_relay_json(raw) if raw else None
+    except (OSError, http.client.HTTPException):
+        raise PermissionError("BAO_RELAY_LOCAL_HTTP_FAILED") from None
+
+
+def _bao_relay_token(value):
+    return isinstance(value, str) and 0 < len(value) <= 4096 and all(
+        33 <= ord(c) <= 126 for c in value)
+
+
+def _bao_relay_session(peer, deadline, config_sha, credentials, verify_peer, transport=None):
+    """Exact three-message sequence; a token never outlives the session silently."""
+    import hmac, time
+    transport = transport or _bao_relay_http
+    token = None
+    success = False
+    try:
+        verify_peer()
+        _bao_relay_send(peer, deadline, {"profile": BAO_RELAY_PROFILE, "config_sha256": config_sha})
+        for path, method in ((BAO_LOGIN, "POST"), (BAO_READ, "GET"), (BAO_REVOKE, "POST")):
+            request = _bao_relay_recv(peer, deadline)
+            verify_peer()
+            need(isinstance(request, dict) and set(request) == {"path", "method", "payload", "token"}
+                 and request["path"] == path and request["method"] == method,
+                 "BAO_RELAY_SEQUENCE")
+            payload, supplied = request["payload"], request["token"]
+            if path == BAO_LOGIN:
+                need(supplied is None and type(payload) is dict and set(payload) == set(credentials)
+                     and all(_bao_relay_token(payload[key]) and hmac.compare_digest(payload[key], credentials[key])
+                             for key in credentials), "BAO_RELAY_EXACT_APPROLE")
+                _bao_deadline(deadline)
+                status, data = transport(path, method, credentials, None, deadline=deadline)
+                if 200 <= status < 300:
+                    candidate = data.get("auth", {}).get("client_token") if isinstance(data, dict) and isinstance(data.get("auth"),dict) else None
+                    need(_bao_relay_token(candidate), "BAO_RELAY_LOGIN_RESPONSE")
+                    token = candidate
+                    data = {"auth": {"client_token": token}}
+            else:
+                need(payload is None and _bao_relay_token(supplied) and token is not None
+                     and hmac.compare_digest(supplied, token), "BAO_RELAY_EXACT_TOKEN")
+                _bao_deadline(deadline)
+                status, data = transport(path, method, None, token, deadline=deadline)
+                if path == BAO_READ:
+                    if 200 <= status < 300:
+                        values = data.get("data", {}).get("data") if isinstance(data, dict) and isinstance(data.get("data"),dict) else None
+                        keys = {"private_key_pem", "certificate_pem", "certificate_thumbprint", "generation"}
+                        need(isinstance(values, dict) and keys.issubset(values)
+                             and all(isinstance(values[k],str) and 0 < len(values[k]) <= 32768 for k in keys),
+                             "BAO_RELAY_FIXED_SECRET_FIELDS")
+                        data = {"data": {"data": {key: values[key] for key in keys}}}
+                        success = True
+                elif 200 <= status < 300:
+                    token = None
+                    data = None
+            _bao_deadline(deadline)
+            verify_peer()
+            _bao_relay_send(peer, deadline, {"status": status, "data": data if 200 <= status < 300 else None})
+            if path == BAO_LOGIN and not 200 <= status < 300:
+                break
+        need(success and token is None, "BAO_RELAY_NOT_VERIFIED")
+    finally:
+        # Even a peer loss, timeout, malformed read or changed ownership cannot
+        # prevent attempting to revoke this exact one-session token. Never read
+        # another resource or retry login on this path. Failure blocks success.
+        if token is not None:
+            status, _ = transport(BAO_REVOKE, "POST", None, token, deadline=time.monotonic()+5)
+            need(200 <= status < 300, "BAO_RELAY_REVOCATION_UNVERIFIED")
+
+
+def _bao_socket_identity(path):
+    import stat
+    meta = path.lstat()
+    need(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 1000
+         and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_nlink == 1
+         and path.parent.resolve(strict=True) == path.parent, "BAO_RELAY_SOCKET_CUSTODY")
+    return (meta.st_dev, meta.st_ino, meta.st_uid, meta.st_gid)
+
+
+def _bao_pid_identity(pid):
+    """Independently observe the lifetime, namespace and cgroup of a host PID."""
+    need(type(pid) is int and pid > 1, "BAO_RELAY_PID")
+    root = Path("/proc") / str(pid)
+    status = (root / "status").read_text()
+    rows = {line.split(":", 1)[0]: line.split(":", 1)[1].split() for line in status.splitlines() if ":" in line}
+    raw = (root / "stat").read_text()
+    tail = raw[raw.rfind(")") + 2:].split()
+    ns = tuple((info.st_dev, info.st_ino) for info in ((root / "ns/pid").stat(), (root / "ns/mnt").stat(),
+             (root / "ns/net").stat(), (root / "ns/user").stat()))
+    cgroup = (root / "cgroup").read_bytes()
+    need(0 < len(cgroup) <= 8192 and rows.get("Uid") == ["1000"] * 4
+         and rows.get("Gid") == ["1000"] * 4 and rows.get("NSpid")
+         and all(x.isdecimal() for x in rows["NSpid"]), "BAO_RELAY_ACTUAL_PROCESS")
+    return (tail[19], ns, cgroup, tuple(map(int, rows["NSpid"])))
+
+
+def _bao_pidfd_matches(fd, pid):
+    raw = (Path("/proc/self/fdinfo") / str(fd)).read_text()
+    values = [line.split()[1:] for line in raw.splitlines() if line.startswith("Pid:")]
+    return values == [[str(pid)]]
+
+
+def _bao_relay_credentials(host):
+    import hmac
+    host.install.root_dir(BAO_LIFECYCLE_SOURCE)
+    credentials = {}
+    for key in ("role_id", "secret_id"):
+        # Same exact root-owned lifecycle AppRole, not a merely UID1000-owned
+        # projection that could select another role. Never log either value.
+        source = host.install.read(BAO_LIFECYCLE_SOURCE / key.replace("_","-"), 0, 0o600, maximum=4096)
+        raw = host.install.read(GRAPH_PROJECTION / key, 1000, 0o600, maximum=4096)
+        need(hmac.compare_digest(source, raw), "BAO_RELAY_APPROLE_PROJECTION_CHANGED")
+        try:
+            value = raw.decode("ascii").strip()
+        except UnicodeError:
+            raise PermissionError("BAO_RELAY_APPROLE_ENCODING") from None
+        need(_bao_relay_token(value), "BAO_RELAY_APPROLE_BOUND")
+        credentials[key] = value
+    return credentials
+
+
+def _run_claim_bao_relay(host, plan, reference, process, identity, deadline):
+    import os, select, socket, struct
+    path = BAO_RELAY_SOCKET
+    socket_id = _bao_socket_identity(path)
+    def current_init():
+        row = process._owned_id(identity, verify_binding=True, return_row=True)
+        state = row.get("State", {})
+        need(state.get("Running") is True and type(state.get("Pid")) is int, "BAO_RELAY_RUNNING_INIT")
+        return state["Pid"]
+    init = current_init()
+    init_fd = os.pidfd_open(init)
+    try:
+        init_identity = _bao_pid_identity(init)
+        need(_bao_pidfd_matches(init_fd, init) and init_identity[3][-1] == 1 and len(init_identity[3]) >= 2, "BAO_RELAY_ACTUAL_CONTAINER_INIT")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            _bao_relay_timeout(peer, deadline)
+            try:
+                peer.connect(str(path))
+            except ConnectionRefusedError:
+                # No accepted connection or credential effect yet; exact same
+                # socket/init may still be between bind and listen.
+                need(_bao_socket_identity(path) == socket_id and current_init() == init,
+                     "BAO_RELAY_SOCKET_CHANGED_BEFORE_CONNECT")
+                return False
+            pid, uid, gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                                struct.calcsize("3i")))
+            need(pid != init and uid == gid == 1000, "BAO_RELAY_ACTUAL_PEER")
+            # Obtain the kernel-retained peer PID file descriptor directly
+            # from this connected socket, not by reopening a reusable PID.
+            peer_fd = peer.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERPIDFD", BAO_SO_PEERPIDFD))
+            need(type(peer_fd) is int and peer_fd >= 0, "BAO_RELAY_PEER_PIDFD")
+            try:
+                need(_bao_pidfd_matches(peer_fd, pid), "BAO_RELAY_PEER_PIDFD")
+                peer_identity = _bao_pid_identity(pid)
+                need(peer_identity[1:3] == init_identity[1:3]
+                     and len(peer_identity[3]) == len(init_identity[3]) and peer_identity[3][-1] > 1,
+                     "BAO_RELAY_PEER_OUTSIDE_CLAIM")
+                def verify_peer():
+                    host.verify_intent(plan, reference)
+                    need(not select.select([init_fd, peer_fd], [], [], 0)[0]
+                         and current_init() == init and _bao_pidfd_matches(init_fd, init)
+                         and _bao_pidfd_matches(peer_fd, pid) and _bao_pid_identity(init) == init_identity
+                         and _bao_pid_identity(pid) == peer_identity and _bao_socket_identity(path) == socket_id,
+                         "BAO_RELAY_PEER_OR_SOCKET_CHANGED")
+                verify_peer()
+                credentials = _bao_relay_credentials(host)
+                _bao_relay_session(peer, deadline, plan.manifest["pilot_config_sha256"], credentials, verify_peer)
+                return True
+            finally:
+                os.close(peer_fd)
+    finally:
+        os.close(init_fd)
 
 
 class RootPartnerHost:
@@ -1025,6 +1326,7 @@ class RootPartnerHost:
         return pa == la == 401 and pm == pam == lam
 
     def inspect(self, candidate, reviewed, rollback, *, clock=None):
+        import os
         admission(self.pins)
         need(candidate == self.pins.get("source_sha") and candidate != rollback,
              "ACTIVE_ADMITTED_SOURCE_ONLY")
@@ -1044,6 +1346,9 @@ class RootPartnerHost:
             and config.get("credential_profile") == "isolated-preproduction"
             and config.get("home") == owner.owner_from(policy).tenant, "EXACT_ROOT_PILOT_CONFIG")
         launch = review["launch"]
+        if launch.get("openbao_transport") == BAO_RELAY_PROFILE:
+            need(not os.path.lexists(BAO_RELAY_SOCKET), "UNKNOWN_ISOLATED_BAO_SOCKET")
+            _bao_relay_credentials(self)
         now = (clock or (lambda:datetime.now(timezone.utc)))()
         # Independently obtain this record from the actual relay. A configured
         # destination or anonymous 503 alone is not effective-route evidence.
@@ -1130,10 +1435,13 @@ class RootPartnerHost:
              ==dict(scope_sha256=plan.digest,reference=reference), "ORIGINAL_PILOT_INTENT")
 
     def run_lease(self, plan, reference, process, now):
-        import time
+        import os, stat, time
         from concurrent.futures import ThreadPoolExecutor
         self.verify_intent(plan,reference)
         observed = None
+        relay_required = plan.manifest.get("openbao_transport") == BAO_RELAY_PROFILE
+        relay_done = not relay_required
+        relay_deadline = time.monotonic() + min(90, remaining_seconds(plan, max(now, datetime.now(timezone.utc)))) if relay_required else None
         with ThreadPoolExecutor(max_workers=1) as worker:
             task = worker.submit(process.run, now)
             try:
@@ -1141,8 +1449,18 @@ class RootPartnerHost:
                     ids = process._ids()
                     if ids:
                         actual = process._owned_id(ids[0], verify_binding=True)
-                        if observed is None and self.observe_route(plan.manifest):
+                        if not relay_done:
+                            need(time.monotonic() < relay_deadline, "BAO_RELAY_STARTUP_EXPIRED")
+                            if os.path.lexists(BAO_RELAY_SOCKET):
+                                meta = BAO_RELAY_SOCKET.lstat()
+                                need(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 1000,
+                                     "FOREIGN_BAO_RELAY_SOCKET")
+                                if stat.S_IMODE(meta.st_mode) == 0o600:
+                                    relay_done = _run_claim_bao_relay(self, plan, reference, process, actual, relay_deadline)
+                        if relay_done and observed is None and self.observe_route(plan.manifest):
                             observed = actual
+                    if not relay_done:
+                        need(time.monotonic() < relay_deadline, "BAO_RELAY_STARTUP_EXPIRED")
                     time.sleep(1)
             except BaseException:
                 # Cleanup of the exact claim-owned container also ends the

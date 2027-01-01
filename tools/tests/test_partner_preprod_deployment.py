@@ -161,6 +161,8 @@ def test_graph_deployment_on_disposable_runner():
         pilot.ENGINE_NETWORK, pilot.ENGINE_SOCKET.parent, deploy.UNIT_PATH))
     assert not any((Path("/sys/class/net") / n).exists() for n in (deploy.HOST_LINK, deploy.PEER_LINK))
     _exercise_connected_rules()
+    from tools.tests.graph_forwarding_amendment_fixture import exercise_forwarding
+    exercise_forwarding(_run, _review, _observations)
     a = inputs()
     a["routes"] = json.loads(_run([deploy.IP, "-4", "-j", "route", "show", "table", "all"]))
     plan = deploy.prepare_engine_deployment(**a)
@@ -207,6 +209,8 @@ def test_graph_deployment_on_disposable_runner():
             _run([*pilot.ENGINE_PREFIX, "container", "rm", cid])
     finally:
         _run([*pilot.ENGINE_PREFIX, "image", "rm", image])
+    from tools.tests.graph_relay_peer_fixture import exercise_peer_relay
+    exercise_peer_relay(_run, pin)
     _probe()  # Verify denial with Docker's final namespace rules installed.
     host._engine_pin = "0" * 64
     with pytest.raises(PermissionError, match="REVIEWED_ENGINE_REQUIRED"):
@@ -382,3 +386,83 @@ def _exercise_connected_rules():
     finally:
         for name in reversed(created):
             _run([ip, "netns", "delete", name])
+
+
+def test_connected_relay_profile_does_not_open_bao_forward_or_route():
+    result = _review(openbao_transport=pilot.BAO_RELAY_PROFILE)
+    assert result["openbao_url"] == pilot.BAO_RELAY_ORIGIN
+    assert result["openbao_transport"] == pilot.BAO_RELAY_PROFILE
+    assert "8200" not in result["host_nft"] and "8200" not in result["namespace_nft"]
+    assert not any("172.22.0.2/32" in route for route in result["routes"])
+    assert len(result["routes"]) == 4
+    assert "tcp dport 443" in result["host_nft"] and "tcp dport 18000" in result["host_nft"]
+    assert "tcp dport 8200" in _review()["host_nft"]
+
+
+def _synthetic_forwarding_review():
+    before = {"docker_user": b"-N DOCKER-USER\n",
+        "filter": b"*filter\n:INPUT ACCEPT [0:0]\n:FORWARD DROP [0:0]\n:OUTPUT ACCEPT [0:0]\n"
+                  b":DOCKER-USER - [0:0]\n:DOCKER-FORWARD - [0:0]\n-A FORWARD -j DOCKER-USER\n"
+                  b"-A FORWARD -j DOCKER-FORWARD\nCOMMIT\n",
+        "raw": b"*raw\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -d 172.22.0.2/32 ! -i br-000000000000 -j DROP\nCOMMIT\n",
+        "host_nft": b'{"nftables":[{"counter":{"packets":12,"bytes":20}},{"rule":{"expr":[{"accept":null}]}}]}',
+        "pilot_nft": b'{"nftables":[]}'}
+    return {"before": before, "reviewed_sha256": {k:install.hash_bytes(v) for k,v in deploy.forwarding_baseline(before).items()},
+            "transaction_nonce": "a"*16}
+
+
+def test_pure_forwarding_amendment_binds_full_empty_baseline_and_exact_pairs():
+    review=_synthetic_forwarding_review()
+    pins={"login.microsoftonline.com":["1.0.0.1","1.1.1.1"],"graph.microsoft.com":["8.8.4.4","8.8.8.8"]}
+    result=_review(openbao_transport=pilot.BAO_RELAY_PROFILE,forwarding_review=review,
+        microsoft=pins,resolvers=["4.2.2.2","9.9.9.9","149.112.112.112"])
+    amendment=result["forwarding_amendment"];rules=amendment["rules"]
+    assert len(rules)==22 and amendment["reverse"]==list(reversed(rules))
+    assert amendment["protected_before_sha256"]==review["reviewed_sha256"]
+    assert amendment["chain"]=="DOCKER-USER" and amendment["execute"] is False
+    assert amendment["requires_authenticated_owner"] and amendment["requires_separate_administrator_prep"]
+    assert "8200" not in str(rules) and "172.22.0.2" not in str(rules)
+    for original,reply in zip(rules[::2],rules[1::2]):
+        assert original[1]==reply[3] and original[3]==reply[1] and original[5]==reply[7] and original[7]==reply[5]
+        assert original[original.index("--dport")+1]==reply[reply.index("--sport")+1]
+        assert original[original.index("--ctdir")+1]=="ORIGINAL" and reply[reply.index("--ctdir")+1]=="REPLY"
+        assert original[original.index("--ctstate")+1]=="NEW,ESTABLISHED" and reply[reply.index("--ctstate")+1]=="ESTABLISHED"
+    assert "forwarding_amendment" not in _review()
+    with pytest.raises(ValueError,match="FORWARD_AMENDMENT_RELAY_ONLY"):
+        _review(forwarding_review=review)
+
+
+@pytest.mark.parametrize("damage", ["missing_raw","tampered_nft","existing_user","return_user","earlier_drop","wrong_order","nonce"])
+def test_forwarding_amendment_rejects_unverified_or_nonempty_baseline(damage):
+    review=_synthetic_forwarding_review();before=review["before"]
+    if damage=="missing_raw":before.pop("raw")
+    elif damage=="tampered_nft":before["host_nft"]=before["host_nft"].replace(b"accept",b"drop")
+    elif damage in ("existing_user","return_user"):
+        before["docker_user"]+=b"-A DOCKER-USER -j RETURN\n"
+        if damage=="existing_user":
+            before["filter"]=before["filter"].replace(b"COMMIT\n",b"-A DOCKER-USER -j RETURN\nCOMMIT\n")
+    elif damage=="earlier_drop":
+        before["filter"]=before["filter"].replace(b"-A FORWARD -j DOCKER-USER\n",
+            b"-A FORWARD -j DROP\n-A FORWARD -j DOCKER-USER\n")
+    elif damage=="wrong_order":
+        before["filter"]=before["filter"].replace(b"-A FORWARD -j DOCKER-USER\n-A FORWARD -j DOCKER-FORWARD\n",
+            b"-A FORWARD -j DOCKER-FORWARD\n-A FORWARD -j DOCKER-USER\n")
+    else:review["transaction_nonce"]="foreign"
+    if damage not in ("missing_raw","tampered_nft"):
+        review["reviewed_sha256"]={k:install.hash_bytes(v) for k,v in deploy.forwarding_baseline(before).items()}
+    with pytest.raises(ValueError):
+        _review(openbao_transport=pilot.BAO_RELAY_PROFILE,forwarding_review=review)
+
+
+def test_forwarding_baseline_normalizes_only_volatile_counts_and_timestamps():
+    review=_synthetic_forwarding_review()
+    before=review["before"]; original=deploy.forwarding_baseline(before)
+    before["filter"]=b"# Generated by iptables-save v1.8 on Thu Dec 31 12:00:00 2026\n"+before["filter"].replace(
+        b":FORWARD DROP [0:0]",b":FORWARD DROP [19:700]")+b"# Completed on Thu Dec 31 12:00:00 2026\n"
+    before["host_nft"]=before["host_nft"].replace(b'"packets":12,"bytes":20',b'"packets":900,"bytes":1200')
+    assert deploy.forwarding_baseline(before)==original
+    assert _review(openbao_transport=pilot.BAO_RELAY_PROFILE,forwarding_review=review)["forwarding_amendment"]["baseline_format"] == "canonical-xtables-nft-json-v1"
+    before["host_nft"]=before["host_nft"].replace(b"accept",b"drop")
+    assert deploy.forwarding_baseline(before)!=original
+    with pytest.raises(ValueError,match="EXACT_FULL_PROTECTED_BASELINE"):
+        _review(openbao_transport=pilot.BAO_RELAY_PROFILE,forwarding_review=review)

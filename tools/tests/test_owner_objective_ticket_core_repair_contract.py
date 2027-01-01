@@ -396,3 +396,162 @@ def test_core_recovery_ledger_failure_restores_exact_original(case,tmp_path,monk
     assert result["status"]=="ticket_core_rollback_verified"
     assert host.state=="original" and host.effects.count("replace")==1
     assert host.effects.count("restore_original")==1
+
+
+def v2_offer():
+    value = offer()
+    paths = native.REPAIR_ARTIFACT_V2_PATHS
+    before = {path: ("old:" + path).encode() for path in paths}
+    after = {path: ("new:" + path).encode() for path in paths}
+    value.update(schema_version="2.0", profile=native.REPAIR_ARTIFACT_V2_PROFILE,
+        queue_projection_sha="4"*40, bounded_feature_sha="5"*40,
+        queue_projection_patch_sha256="6"*64, bounded_feature_patch_sha256="7"*64,
+        bounded_projection_patch_sha256="8"*64,
+        files={path:dict(before_sha256=c.digest(before[path]),after_sha256=c.digest(after[path]),
+                         uid=0,gid=1000,mode=0o644) for path in paths},
+        original_directories={path:dict(uid=0,gid=1000,mode=0o755)
+                              for path in native.repair_artifact_parent_paths(paths)})
+    return value, before, after
+
+
+def test_v2_layer_contains_exact_four_reviewed_files():
+    v, before, after = v2_offer()
+    profile=v["profile"]
+    verified=c.check_source_files(before,after,v["files"],profile=profile)
+    out=BytesIO()
+    with tarfile.open(fileobj=out,mode="w",format=tarfile.USTAR_FORMAT) as tar:
+        for name, row in v["original_directories"].items():
+            info=tarfile.TarInfo(name);info.type=tarfile.DIRTYPE
+            info.uid,info.gid,info.mode=row["uid"],row["gid"],row["mode"];tar.addfile(info)
+        for name,raw in after.items():
+            info=tarfile.TarInfo("app/"+name);info.uid=0;info.gid=1000;info.mode=0o644
+            info.size=len(raw);tar.addfile(info,BytesIO(raw))
+    raw=out.getvalue()
+    v["layer_diff_id"]="sha256:"+c.digest(raw)
+    assert c.validate_offer(v)==v
+    assert c.verify_layer(raw,layer_diff_id=v["layer_diff_id"],files=verified,
+                          original_directories=v["original_directories"],profile=profile)=={
+        name:c.digest(blob) for name,blob in after.items()}
+    with pytest.raises(PermissionError):
+        c.check_source_files(before,after,v["files"])  # V1 is still the two-file contract.
+    with pytest.raises(PermissionError):
+        c.verify_layer(raw,layer_diff_id=v["layer_diff_id"],files=verified,
+                       original_directories=v["original_directories"])
+    bad=deepcopy(v);bad["files"].pop(native.REPAIR_ARTIFACT_WORKER_PATHS[0])
+    with pytest.raises(PermissionError):c.validate_offer(bad)
+    bad=deepcopy(v);bad["original_directories"]["app/config"]={"uid":0,"gid":0,"mode":0o755}
+    with pytest.raises(PermissionError):c.validate_offer(bad)
+
+
+@pytest.mark.parametrize("fault",["profile","missing_stage","same_stage","extra_file","old_scope"])
+def test_v2_rejects_wrong_profile_or_stage(fault):
+    v,_,_=v2_offer()
+    if fault=="profile":v["profile"]="caller-defined"
+    if fault=="missing_stage":v.pop("queue_projection_patch_sha256")
+    if fault=="same_stage":v["queue_projection_sha"]=v["rollback_sha"]
+    if fault=="extra_file":v["files"]["config/permissions.json"]=deepcopy(v["files"][c.SOURCE])
+    if fault=="old_scope":v["schema_version"]="1.0"
+    with pytest.raises(PermissionError):c.validate_offer(v)
+
+
+def v2_git_case(tmp_path):
+    """Real disposable commit ancestry/patch proof, never a live host or provider."""
+    import subprocess, json
+    repo=tmp_path/"repo";repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],stderr=subprocess.PIPE)
+    git("init","-q")
+    git("config","user.name","Synthetic Test")
+    git("config","user.email","test@example.invalid")
+    def write(path, text):
+        file=repo/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(text)
+    def commit(message):
+        git("add",".");git("commit","-q","-m",message)
+        return git("rev-parse","HEAD").decode().strip()
+    def digest(old,new):
+        return c.digest(git("diff","--binary","--full-index",old,new))
+    for path in native.REPAIR_ARTIFACT_V2_PATHS:
+        write(path,"old\n")
+    for path in native.REPAIR_V2_FEATURE_PATHS[2:]:write(path,"old guard\n")
+    rollback=commit("legacy")
+    git("checkout","-qb","prep/v2-test")
+    for path in c.PATHS:write(path,"signed source\n")
+    queue=commit("project exact queue patch")
+    for path in native.REPAIR_ARTIFACT_WORKER_PATHS:write(path,"bounded legacy wait\n")
+    candidate=commit("reviewed legacy projection")
+    git("checkout","-qb","main",rollback)
+    for path in native.REPAIR_ARTIFACT_WORKER_PATHS:write(path,"old\nnewer held logic\n")
+    commit("newer mainline")
+    for path in c.PATHS:write(path,"signed source\n")
+    first=commit("reviewed queue feature")
+    for path in native.REPAIR_ARTIFACT_WORKER_PATHS:write(path,"bounded held wait\nnewer held logic\n")
+    for path in native.REPAIR_V2_FEATURE_PATHS[2:]:write(path,"reviewed fingerprint\n")
+    second=commit("reviewed bounded mainline and fingerprint")
+    value,_,_=v2_offer()
+    value.update(candidate_sha=candidate,rollback_sha=rollback,reviewed_feature_sha=first,
+        queue_projection_sha=queue,bounded_feature_sha=second,
+        feature_patch_sha256=digest(first+"^1",first),patch_sha256=digest(rollback,candidate),
+        queue_projection_patch_sha256=digest(rollback,queue),
+        bounded_projection_patch_sha256=digest(queue,candidate),
+        bounded_feature_patch_sha256=digest(second+"^1",second),
+        projection_ref="refs/heads/prep/v2-test")
+    for path,row in value["files"].items():
+        row.update(before_sha256=c.digest(git("show",rollback+":"+path)),
+                   after_sha256=c.digest(git("show",candidate+":"+path)))
+    def review(v):
+        write(native.REPAIR_V2_REVIEW,json.dumps(native.repair_v2_fingerprint(v),sort_keys=True)+"\n")
+        return commit("protected fingerprint")
+    reviewed=review(value)
+    git("remote","add","origin",str(repo))
+    return value,reviewed,git,review
+
+
+def test_v2_proof_exact_chain_and_independent_protected_review(tmp_path):
+    value,reviewed,git,_=v2_git_case(tmp_path)
+    assert native.repair_v2_source_proof(git,value,reviewed)==value["files"]
+    # V2 protects the exact legacy-specific worker patch despite mainline held logic.
+    assert native.repair_v2_fingerprint(value)["reviewed_files"].keys()==set(native.REPAIR_ARTIFACT_V2_PATHS)
+
+
+@pytest.mark.parametrize("fault",["unreviewed_offer","bad_parent","wrong_worker_digest","moved_ref","wrong_blob","feature_not_ancestor","wrong_feature_scope"])
+def test_v2_proof_rejects_substitution(tmp_path,fault):
+    import subprocess
+    value,reviewed,git,review=v2_git_case(tmp_path)
+    if fault=="unreviewed_offer":
+        value["bounded_projection_patch_sha256"]="a"*64
+    elif fault=="bad_parent":
+        value["queue_projection_sha"]=git("rev-parse",value["reviewed_feature_sha"]+"^1").decode().strip()
+        reviewed=review(value)
+    elif fault=="wrong_worker_digest":
+        value["bounded_projection_patch_sha256"]="a"*64;reviewed=review(value)
+    elif fault=="moved_ref":
+        git("branch","-f","prep/v2-test",value["queue_projection_sha"])
+    elif fault=="wrong_blob":
+        value["files"][c.SOURCE]["after_sha256"]="a"*64;reviewed=review(value)
+    elif fault=="feature_not_ancestor":
+        # A distinct commit outside protected ancestry cannot supply a feature.
+        tree=git("rev-parse",value["candidate_sha"]+"^{tree}").decode().strip()
+        value["bounded_feature_sha"]=git("commit-tree",tree,"-p",value["candidate_sha"],
+                                         "-m","unreviewed orphan").decode().strip()
+        reviewed=review(value)
+    elif fault=="wrong_feature_scope":
+        # An ancestor with the wrong full-file scope is not the bounded feature.
+        value["bounded_feature_sha"]=git("rev-parse",value["reviewed_feature_sha"]+"^1").decode().strip()
+        value["bounded_feature_patch_sha256"]=c.digest(git("diff","--binary","--full-index",value["bounded_feature_sha"]+"^1",value["bounded_feature_sha"]))
+        reviewed=review(value)
+    with pytest.raises((PermissionError,subprocess.CalledProcessError)):
+        native.repair_v2_source_proof(git,value,reviewed)
+
+
+def test_v2_scope_preserves_native_action_and_v1_recovery():
+    v,_,_=v2_offer()
+    args=repair_args();args["evidence"].update(offer=v,offer_sha256=native._hash(v))
+    plan=native.repair_build_plan(**args)
+    assert plan.scope()["release_kind"]==native.REPAIR_ARTIFACT_V2_PROFILE
+    profile=native.repair_profile(plan)
+    assert profile.expected_steps()[0]["arguments"]["scope_sha256"]==plan.digest
+    assert "bounded waiting-device rechecks" in profile.impact
+    assert len(profile.impact)<=800
+    old=native.repair_build_plan(**repair_args())
+    assert old.scope()["release_kind"]==c.PROFILE
+    assert native.repair_profile(old).sha256!=profile.sha256
