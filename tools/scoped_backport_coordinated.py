@@ -107,6 +107,94 @@ REVIEWED_TARGET_PATHS = {
 }
 
 
+# Exact reviewed local reader only. Reuse the existing signed coordinated
+# transaction; there is no caller-selected environment override or grant.
+READER_PROFILE = "aot-local-universal-reader-v1"
+READER_ROLLBACK = "1c9533d52d93e343628d7f77cc0437778c9e5e08"
+READER_TREE = "aa0fdea97368995588167121f883a05c01ea2083"
+READER_PATCH = "dc0c716a0b0c34b0b8adabd76515fd3675574803e147f6eaa1250d58d3ebcd4c"
+READER_FEATURES = (
+    "9771ba7948d44937eee4acf07929d23037a03df7",
+    "052e49746d8cd5762f7ae6b4f8a999902439f6ee",
+)
+READER_SOURCE = "config/universal-query-activation.json"
+READER_ENV_KEY = "JASON_UNIVERSAL_QUERY_ENABLED"
+READER_CHANGED_PATHS = frozenset({
+    '.github/workflows/conversation-experience.yml',
+    'config/universal-query-activation.json',
+    'implementation/orchestrator/dynamic_conversation_intent.py',
+    'implementation/orchestrator/model_runtime_adapter.py',
+    'implementation/orchestrator/ollama_reasoning.py',
+    'implementation/orchestrator/open_world_discovery.py',
+    'implementation/orchestrator/open_world_enrichment.py',
+    'implementation/orchestrator/open_world_evidence_materialization.py',
+    'implementation/orchestrator/open_world_execution.py',
+    'implementation/orchestrator/open_world_query_planning.py',
+    'implementation/orchestrator/open_world_schema.py',
+    'implementation/orchestrator/open_world_selector_grounding.py',
+    'implementation/orchestrator/open_world_semantic_mapping.py',
+    'implementation/orchestrator/open_world_teams_query_flow.py',
+    'implementation/orchestrator/provider_read_capability_catalog.py',
+    'implementation/orchestrator/resource_capability_catalog.py',
+    'implementation/orchestrator/tests/test_model_runtime_adapter.py',
+    'implementation/orchestrator/tests/test_ollama_reasoning.py',
+    'implementation/runtime_service/src/jason_runtime/composition.py',
+    'implementation/runtime_service/src/jason_runtime/conversation_experience_cutover.py',
+    'implementation/runtime_service/tests/test_conversation_experience_cutover.py',
+    'implementation/runtime_service/tests/test_local_reader_routing.py',
+    'infrastructure/jason-runtime/production-deploy.sh',
+    'tools/tests/test_autotask_release_deploy_profile.py',
+})
+READER_DECLARATION = {
+    "schema_version": "1.1", "profile": "aot-internal-read-v1",
+    "provider_ids": ["autotask", "datto_rmm"],
+}
+
+
+def require_reader_scope(manifest: Mapping) -> None:
+    if (manifest.get("schema_version") != "3.0"
+            or manifest.get("profile") != READER_PROFILE
+            or manifest.get("standing_authority") is not False
+            or manifest.get("provider_writes_allowed") is not False
+            or manifest.get("reviewed_feature_sha") != READER_FEATURES[-1]
+            or manifest.get("rollback_sha") != READER_ROLLBACK
+            or len(manifest.get("targets", ())) != 1
+            or manifest["targets"][0].get("name") != "jason-runtime"
+            or manifest["targets"][0].get("rollback_revision") != READER_ROLLBACK
+            or len(manifest.get("projections", {})) != 1):
+        deny("LOCAL_READER_EXACT_SCOPE")
+    projection = manifest["projections"].get(manifest["targets"][0].get("projection"))
+    if (not isinstance(projection, Mapping)
+            or projection.get("rollback_sha") != READER_ROLLBACK
+            or set(projection.get("changed_files", ())) != READER_CHANGED_PATHS):
+        deny("LOCAL_READER_EXACT_PROJECTION")
+
+
+def require_reader_source(repo: Path, manifest: Mapping) -> None:
+    require_reader_scope(manifest)
+    if not all(_ancestor(repo, feature, manifest["protected_main_sha"])
+               for feature in READER_FEATURES):
+        deny("LOCAL_READER_REVIEWED_FEATURE_NOT_PROTECTED")
+    candidate = manifest["candidate_sha"]
+    if _git(repo, "rev-parse", candidate + "^{tree}").decode().strip() != READER_TREE:
+        deny("LOCAL_READER_SOURCE_TREE")
+    patch = _git(repo, "diff", "--binary", "--full-index", READER_ROLLBACK, candidate)
+    if sha256(patch).hexdigest() != READER_PATCH:
+        deny("LOCAL_READER_SOURCE_PATCH")
+    for revision in (candidate, manifest["protected_main_sha"]):
+        try:
+            doc = json.loads(_git(repo, "show", revision + ":" + READER_SOURCE))
+        except (ValueError, UnicodeError):
+            deny("LOCAL_READER_SOURCE_DECLARATION")
+        if doc != READER_DECLARATION:
+            deny("LOCAL_READER_SOURCE_DECLARATION")
+
+
+def reader_environment(manifest: Mapping) -> dict[str, dict[str, str]]:
+    require_reader_scope(manifest)
+    return {"jason-runtime": {READER_ENV_KEY: "true"}}
+
+
 def require_observe_scope(manifest: Mapping) -> None:
     """Fail closed on every new standing-authority profile except this one.
 
@@ -298,6 +386,8 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         deny("COORDINATED_SIGNED_ANCHOR")
     if m["profile"] == MAIL_PROFILE:
         _mail_scope(m)
+    elif m["profile"] == READER_PROFILE:
+        require_reader_scope(m)
     elif m["standing_authority"] is True:
         require_observe_scope(m)
     elif m["profile"] == PROFILE:
@@ -400,6 +490,8 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
                 deny("MAIL_READ_PUBLIC_DECLARATION_MISSING")
             if doc != expected:
                 deny("MAIL_READ_PUBLIC_DECLARATION_DRIFT")
+    if m["profile"] == READER_PROFILE:
+        require_reader_source(repo, m)
     if m["standing_authority"] is True:
         # Every projected image must carry the exact reviewed ON declaration;
         # an arbitrary environment flag is never accepted as source authority.
