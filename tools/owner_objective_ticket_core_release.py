@@ -1090,8 +1090,22 @@ REPAIR_LOWDISK_FEATURE_PARENT2 = "b2d01815228535911069f39a08b63141afa9339e"
 REPAIR_LOWDISK_TREE = "386889eb50070226cb235b6e5550a39abe9ca466"
 REPAIR_LOWDISK_PATCH = "8297f7aac6e7c6bf9df4b07cd2cd1b36a09f11c6fb47a8d4e7b5806eb19ea773"
 REPAIR_LOWDISK_FEATURE_PATCH = "149c60c7e2ef1941a0e26f60f258efb9a0f2a8db9c0932609b9cc77d43dc43ad"
+# Corrected non-C evidence projection: preserve historical v1 admission and
+# signed recovery unchanged. This is the same native action and five paths;
+# the old projection is source provenance only, never another image release.
+REPAIR_LOWDISK_CORRECTED_PROFILE = "ticket-core-lowdisk-backupiq-repair-v2"
+REPAIR_LOWDISK_CORRECTED_TREE = "0b58f63a39091904c42372f669cb8b62e328a933"
+REPAIR_LOWDISK_CORRECTED_PATCH = "0cdbd963506cf910372659492948f2ca51f29848c91283df51c3e6a48d7fc8eb"
+REPAIR_LOWDISK_CORRECTION = "6a61438ce19ca90bf8acd663a40b52851e8f8d38"
+REPAIR_LOWDISK_CORRECTION_PARENT = "588f2eeaa48d6fad03a5788735656e9fa15b11a7"
+REPAIR_LOWDISK_CORRECTION_ACCEPTED = "2dfe49db296c06789316caa1030fcb3f829cdfbf"
+REPAIR_LOWDISK_CORRECTION_FEATURE_PATCH = "6afb98b39c3ace6579dbcad1b156a6df567b1f20e3d33204addbd99793169f35"
+REPAIR_LOWDISK_CORRECTION_PROJECTION_PATCH = "c1d806f0a9e95a43e94458e3cbaad865fb9d5ee79ad45f52aab5a4e9d53f806d"
+REPAIR_LOWDISK_CORRECTED_PROVENANCE = (
+    "historical_projection_sha", "historical_projection_ref",
+)
 REPAIR_ARTIFACT_PROFILES = (REPAIR_ARTIFACT_PROFILE, REPAIR_ARTIFACT_V2_PROFILE,
-                            REPAIR_LOWDISK_PROFILE)
+                            REPAIR_LOWDISK_PROFILE, REPAIR_LOWDISK_CORRECTED_PROFILE)
 REPAIR_V2_FEATURE_PATHS = REPAIR_ARTIFACT_WORKER_PATHS + (
     "tools/owner_objective_journal_admission.py",
     "tools/tests/test_owner_objective_journal_admission.py",
@@ -1112,7 +1126,7 @@ def repair_artifact_need(value, code):
 
 def repair_artifact_paths(profile):
     repair_artifact_need(profile in REPAIR_ARTIFACT_PROFILES, "UNKNOWN_REPAIR_PROFILE")
-    if profile == REPAIR_LOWDISK_PROFILE:
+    if profile in (REPAIR_LOWDISK_PROFILE, REPAIR_LOWDISK_CORRECTED_PROFILE):
         return REPAIR_LOWDISK_PATHS
     return REPAIR_ARTIFACT_V2_PATHS if profile == REPAIR_ARTIFACT_V2_PROFILE else REPAIR_ARTIFACT_PATHS
 
@@ -1335,11 +1349,14 @@ def repair_artifact_validate_offer(value: Mapping) -> dict:
     repair_artifact_need(isinstance(value, Mapping), "OFFER_SCHEMA")
     paths = repair_artifact_paths(value.get("profile"))
     v2 = value.get("profile") == REPAIR_ARTIFACT_V2_PROFILE
+    corrected = value.get("profile") == REPAIR_LOWDISK_CORRECTED_PROFILE
     if v2:
         fields.update(REPAIR_V2_PROVENANCE)
+    if corrected:
+        fields.update(REPAIR_LOWDISK_CORRECTED_PROVENANCE)
     repair_artifact_need(set(value)==fields, "OFFER_SCHEMA")
     v=dict(value)
-    repair_artifact_need(v["schema_version"]==("2.0" if v2 else "1.0") and v["target"]==REPAIR_ARTIFACT_TARGET
+    repair_artifact_need(v["schema_version"]==("2.0" if v2 or corrected else "1.0") and v["target"]==REPAIR_ARTIFACT_TARGET
          and v["production_authority"] is False and
          all(repair_artifact__sha(v[k],40) for k in ("candidate_sha","rollback_sha","reviewed_feature_sha"))
          and v["candidate_sha"]!=v["rollback_sha"]
@@ -1362,6 +1379,19 @@ def repair_artifact_validate_offer(value: Mapping) -> dict:
             and v["patch_sha256"] == REPAIR_LOWDISK_PATCH
             and v["feature_patch_sha256"] == REPAIR_LOWDISK_FEATURE_PATCH,
             "EXACT_LOWDISK_HISTORICAL_PROVENANCE")
+    if corrected:
+        repair_artifact_need(
+            v["rollback_sha"] == REPAIR_LOWDISK_ROLLBACK
+            and v["reviewed_feature_sha"] == REPAIR_LOWDISK_FEATURE
+            and v["patch_sha256"] == REPAIR_LOWDISK_CORRECTED_PATCH
+            and v["feature_patch_sha256"] == REPAIR_LOWDISK_FEATURE_PATCH
+            and repair_artifact__sha(v["historical_projection_sha"],40)
+            and len({v["historical_projection_sha"],v["candidate_sha"],v["rollback_sha"],
+                     v["reviewed_feature_sha"],REPAIR_LOWDISK_CORRECTION})==5
+            and isinstance(v["historical_projection_ref"],str)
+            and re.fullmatch(r"refs/heads/prep/[a-z0-9-]{5,100}",v["historical_projection_ref"])
+            and v["historical_projection_ref"] != v["projection_ref"],
+            "EXACT_LOWDISK_CORRECTED_PROVENANCE")
     repair_artifact_need(isinstance(v["files"],Mapping) and set(v["files"])==set(paths), "EXACT_OFFER_FILES")
     # Full reviewed file hashes and metadata are validated again by the root
     # source and layer validators, from actual Git and image data.
@@ -1420,6 +1450,7 @@ REPAIR_ARTIFACT_CONTRACT = IMPLEMENTATION
 REPAIR_REVIEW = "config/ticket-core-code-repair-review.json"
 REPAIR_V2_REVIEW = "config/ticket-core-code-repair-v2-review.json"
 REPAIR_LOWDISK_REVIEW = "config/ticket-core-lowdisk-backupiq-repair-v1-review.json"
+REPAIR_LOWDISK_CORRECTED_REVIEW = "config/ticket-core-lowdisk-backupiq-repair-v2-review.json"
 REPAIR_CONTAINER = CONTAINER
 REPAIR_VERIFY_SECONDS = 300
 
@@ -1519,6 +1550,9 @@ def repair_profile(plan):
     if e["offer"]["profile"] == REPAIR_LOWDISK_PROFILE:
         impact = (". Exact reviewed five-file structured Datto disk-alert and BackupIQ read repair; "
                   "preserve cleanup limits, server protections, existing worker controls and configuration. ")
+    if e["offer"]["profile"] == REPAIR_LOWDISK_CORRECTED_PROFILE:
+        impact = (". Exact reviewed five-file structured Datto disk-alert and BackupIQ repair; "
+                  "evidence scoped to affected volume, preserve cleanup limits and server protections. ")
     return ReviewedNativeProfile(COMPONENT,a.document(plan.native_config)["policy_digest"],
         "Release the exact Ticket Core code repair",
         "Replace only "+REPAIR_CONTAINER+" from "+e["original_image"]+" to "+e["candidate_image"]+
@@ -1705,6 +1739,87 @@ def repair_lowdisk_source_proof(git, offer, reviewed):
         v["files"],profile=v["profile"])
 
 
+def repair_lowdisk_corrected_fingerprint(offer):
+    offer = artifact.validate_offer(offer)
+    need(offer["profile"] == REPAIR_LOWDISK_CORRECTED_PROFILE, "EXACT_LOWDISK_CORRECTED_PROFILE")
+    return dict(schema_version="2.0", profile=REPAIR_LOWDISK_CORRECTED_PROFILE,
+        candidate_sha=offer["candidate_sha"], rollback_sha=offer["rollback_sha"],
+        candidate_tree=REPAIR_LOWDISK_CORRECTED_TREE, offer_sha256=_hash(offer),
+        production_authority=False,
+        reviewed_projection={
+            "historical_projection_sha": offer["historical_projection_sha"],
+            "historical_projection_ref": offer["historical_projection_ref"],
+            "historical_projection_tree": REPAIR_LOWDISK_TREE,
+            "historical_projection_patch_sha256": REPAIR_LOWDISK_PATCH,
+            "reviewed_feature_sha": REPAIR_LOWDISK_FEATURE,
+            "reviewed_feature_first_parent": REPAIR_LOWDISK_FEATURE_PARENT1,
+            "reviewed_feature_second_parent": REPAIR_LOWDISK_FEATURE_PARENT2,
+            "feature_patch_sha256": REPAIR_LOWDISK_FEATURE_PATCH,
+            "correction_feature_sha": REPAIR_LOWDISK_CORRECTION,
+            "correction_feature_parent": REPAIR_LOWDISK_CORRECTION_PARENT,
+            "correction_accepted_sha": REPAIR_LOWDISK_CORRECTION_ACCEPTED,
+            "correction_feature_patch_sha256": REPAIR_LOWDISK_CORRECTION_FEATURE_PATCH,
+            "correction_projection_patch_sha256": REPAIR_LOWDISK_CORRECTION_PROJECTION_PATCH,
+            "patch_sha256": REPAIR_LOWDISK_CORRECTED_PATCH},
+        reviewed_files={path:{key:row[key] for key in ("before_sha256","after_sha256")}
+                        for path,row in offer["files"].items()})
+
+
+def repair_lowdisk_corrected_source_proof(git, offer, reviewed):
+    """Verify both independently reviewed deltas, never replay the original repair.
+
+    The two immutable direct-parent projections have distinct source refs. Only
+    the corrected candidate can be offered as an image. Both trees and every
+    full-index patch are fixed; protected review binds complete offer and exact
+    Git commit identities (including the historical proof-only commit).
+    """
+    v = artifact.validate_offer(offer)
+    need(v["profile"] == REPAIR_LOWDISK_CORRECTED_PROFILE and _hex(reviewed,40),
+         "EXACT_LOWDISK_CORRECTED_REVIEW")
+    need(json.loads(git("show",reviewed+":"+REPAIR_LOWDISK_CORRECTED_REVIEW))
+         == repair_lowdisk_corrected_fingerprint(v), "PROTECTED_LOWDISK_CORRECTED_FINGERPRINT")
+    rollback, candidate, prior, feature = (v[k] for k in
+        ("rollback_sha","candidate_sha","historical_projection_sha","reviewed_feature_sha"))
+    correction=REPAIR_LOWDISK_CORRECTION
+    git("fetch","--no-tags","--no-write-fetch-head","origin",
+        candidate,prior,rollback,feature,correction,REPAIR_LOWDISK_CORRECTION_ACCEPTED)
+    for sha,ref,tree in ((prior,v["historical_projection_ref"],REPAIR_LOWDISK_TREE),
+                        (candidate,v["projection_ref"],REPAIR_LOWDISK_CORRECTED_TREE)):
+        need(git("ls-remote","origin",ref).decode().split()==[sha,ref],"PROJECTION_REF_MOVED")
+        need(git("rev-list","--parents","-n","1",sha).decode().split()==[sha,rollback],
+             "EXACT_LOWDISK_PROJECTION_PARENT")
+        need(git("rev-parse",sha+"^{tree}").decode().strip()==tree,
+             "EXACT_LOWDISK_PROJECTION_TREE")
+    need(git("rev-list","--parents","-n","1",feature).decode().split()==[
+        feature,REPAIR_LOWDISK_FEATURE_PARENT1,REPAIR_LOWDISK_FEATURE_PARENT2],
+         "EXACT_LOWDISK_FEATURE_MERGE_PARENTS")
+    need(git("rev-list","--parents","-n","1",correction).decode().split()==[
+        correction,REPAIR_LOWDISK_CORRECTION_PARENT],"EXACT_LOWDISK_CORRECTION_PARENT")
+    need(git("rev-list","--parents","-n","1",REPAIR_LOWDISK_CORRECTION_ACCEPTED).decode().split()==[
+        REPAIR_LOWDISK_CORRECTION_ACCEPTED,REPAIR_LOWDISK_CORRECTION_PARENT,correction],
+         "EXACT_LOWDISK_ACCEPTED_MERGE")
+    for sha in (feature,REPAIR_LOWDISK_FEATURE_PARENT2,correction,REPAIR_LOWDISK_CORRECTION_ACCEPTED):
+        git("merge-base","--is-ancestor",sha,reviewed)
+    def patch(base, tip, digest, paths):
+        need(git("diff","--no-renames","--name-only",base,tip).decode().splitlines()==list(paths),
+             "EXACT_LOWDISK_PATCH_SCOPE")
+        raw=git("diff","--binary","--full-index",base,tip)
+        need(artifact.digest(raw)==digest,"EXACT_LOWDISK_PATCH_DIGEST")
+        return artifact.patch_edits(raw,paths=paths)
+    paths=REPAIR_LOWDISK_PATHS
+    workers=REPAIR_ARTIFACT_WORKER_PATHS
+    need(patch(rollback,prior,REPAIR_LOWDISK_PATCH,paths)
+        ==patch(REPAIR_LOWDISK_FEATURE_PARENT2,feature,REPAIR_LOWDISK_FEATURE_PATCH,paths),
+         "EXACT_LOWDISK_REVIEWED_PATCH_EDITS")
+    need(patch(prior,candidate,REPAIR_LOWDISK_CORRECTION_PROJECTION_PATCH,workers)
+        ==patch(REPAIR_LOWDISK_CORRECTION_PARENT,correction,REPAIR_LOWDISK_CORRECTION_FEATURE_PATCH,workers),
+         "EXACT_LOWDISK_CORRECTION_PATCH_EDITS")
+    patch(rollback,candidate,REPAIR_LOWDISK_CORRECTED_PATCH,paths)
+    return artifact.check_source_files(
+        {x:git("show",rollback+":"+x) for x in paths},
+        {x:git("show",candidate+":"+x) for x in paths},v["files"],profile=v["profile"])
+
+
 class CoreRepairHost(TicketCoreReleaseHost):
     """Existing Core lifecycle with *only* the image source overlay changed."""
     def boundary_pins(self,*,execution=False):
@@ -1746,6 +1861,8 @@ class CoreRepairHost(TicketCoreReleaseHost):
             return repair_v2_source_proof(install.git, offer, self.reviewed)
         if offer["profile"] == REPAIR_LOWDISK_PROFILE:
             return repair_lowdisk_source_proof(install.git, offer, self.reviewed)
+        if offer["profile"] == REPAIR_LOWDISK_CORRECTED_PROFILE:
+            return repair_lowdisk_corrected_source_proof(install.git, offer, self.reviewed)
         fp=dict(schema_version="1.0",profile=artifact.PROFILE,candidate_sha=self.candidate,
                 rollback_sha=rollback,offer_sha256=_hash(offer),production_authority=False)
         need(json.loads(install.git("show",self.reviewed+":"+REPAIR_REVIEW))==fp,"PROTECTED_REPAIR_FINGERPRINT")
