@@ -54,6 +54,7 @@ def conversation(tmp_path, monkeypatch, *, enabled="true", principal=BoundConver
     for key in ("JASON_PERMISSIVE_DRMM_BASELINE_ENABLED", "JASON_INVESTIGATION_LOOP_ENABLED"):
         monkeypatch.delenv(key, raising=False)
     trace = NS(calls=[], inputs=[], replies=[], sent=[], results=[], fallback=[])
+    trace.capabilities = (SITE, BUNDLE, OTHER)
     def infer(*, url, **kwargs):
         assert url == "http://jason-ollama:11434/api/chat"
         trace.inputs.append(json.loads(kwargs["json"]["messages"][1]["content"]))
@@ -100,9 +101,9 @@ def conversation(tmp_path, monkeypatch, *, enabled="true", principal=BoundConver
         def capabilities():
             return tuple(NS(capability_name=r.capability_name, lifecycle_status="pilot", metadata={
                 "provider_neutral": "true", "read_only": "true", "operation": "search",
-                "selector_keys": "name", "selector_required": "false" if r == BUNDLE else "true",
+                "selector_keys": "name", "selector_required": "false" if r.collection_supported else "true",
                 "resource_types": r.resource_type, "field_paths": "id,name",
-            }) for r in (SITE, BUNDLE, OTHER))
+            }) for r in trace.capabilities)
 
         discovery = OpenWorldResourceDiscovery(capabilities=NS(list_all=capabilities),
                                                providers=NS(list_all=registered))
@@ -124,7 +125,8 @@ def turn(text):
 
 
 def classify(item):
-    return {"information_request": True, "bindings": [], "candidate_resources": [item.resource_handle]}
+    return {"information_request": True, "request_kind": "lookup_table",
+            "candidate_resources": [f"{item.resource_type}.{item.operation}.{0 if item == SITE else 1}"]}
 
 
 def bind(value):
@@ -135,7 +137,7 @@ def bind(value):
 @pytest.mark.parametrize("value", ["North Point", "Absent"])
 def test_turn_reaches_only_grounded_reader(tmp_path, monkeypatch, item, wording, value):
     flow, tr = conversation(tmp_path, monkeypatch)
-    tr.replies = [classify(item), bind(value), proposal(item)]
+    tr.replies = [classify(item), bind(value), {"field_paths": ["name", "id"]}]
     rows = [{"id": 19, "name": value}] if value == "North Point" else []
     tr.results = [dict(provider_id=item.provider_id, output={
         "data": {"sites" if item == SITE else "items": rows}, "coverage_complete": True,
@@ -145,7 +147,8 @@ def test_turn_reaches_only_grounded_reader(tmp_path, monkeypatch, item, wording,
     assert not tr.fallback and len(result.orchestrations) == 1 and not tr.replies
     assert len(tr.sent) == 1 and ("North Point" in result.response_text) == bool(rows)
     assert "could not establish" not in result.response_text
-    assert {x["resource_type"] for x in tr.inputs[0]["resources"]["resources"]} == {"service_bundle","management_site"}
+    assert tr.inputs[0]["resources"]["resources"] == ["management_site.search.0", "service_bundle.search.1"]
+    assert tr.inputs[0]["scalar_searches"] == {"management_site.search.0": ["name"], "service_bundle.search.1": ["name"]}
     assert [x["resource_type"] for x in tr.inputs[-1]["resources"]["resources"]] == [item.resource_type]
 
 
@@ -159,6 +162,7 @@ def test_invalid_route_cannot_broaden_or_retry(tmp_path, monkeypatch, fault):
         classification["candidate_resources"] = []
     tr.replies = [classification, bind("invented" if fault == "fabricated" else "North"), proposal(SITE)]
     if fault == "planner":
+        tr.replies.insert(2, {"field_paths": []})
         tr.results = [dict(provider_id=BUNDLE.provider_id, output={"data": {"items": []}, "coverage_complete": True})]
     answer = flow.handle(turn("Find service bundle North"))
     assert "could not establish" in answer.response_text
@@ -168,7 +172,7 @@ def test_invalid_route_cannot_broaden_or_retry(tmp_path, monkeypatch, fault):
 
 def test_ordinary_chat_and_rollback(tmp_path, monkeypatch):
     flow, tr = conversation(tmp_path, monkeypatch)
-    tr.replies = [{"information_request": False, "bindings": [], "candidate_resources": []}]
+    tr.replies = [{"information_request": False, "request_kind": "other", "candidate_resources": []}]
     assert flow.handle(turn("Thanks")) == "ordinary"
     assert not tr.calls and not tr.sent
     off, _ = conversation(tmp_path, monkeypatch, enabled="false")
@@ -207,3 +211,109 @@ def test_no_scoped_resources_preserves_chat_but_cannot_read(tmp_path, monkeypatc
         assert "could not establish" in result.response_text and not tr.fallback
     else:
         assert result == "ordinary"
+
+
+@pytest.mark.parametrize("fault", ["two_filters", "foreign_label", "invented_field", "false_with_label"])
+def test_bounded_local_contract_rejects_invalid_output(tmp_path, monkeypatch, fault):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    tr.replies = [classify(SITE), bind("North Point"), {"field_paths": ["name"]}]
+    if fault == "two_filters":
+        tr.replies[1]["bindings"] *= 2
+    elif fault == "foreign_label":
+        tr.replies[0]["candidate_resources"] = ["management_site.search.1"]
+    elif fault == "false_with_label":
+        tr.replies[0]["information_request"] = False
+    else:
+        tr.replies[-1]["field_paths"] = ["invented"]
+        tr.results = [dict(provider_id=SITE.provider_id, output={"data": {"sites": []}, "coverage_complete": True})]
+    reply = flow.handle(turn("Show the name of the site named North Point."))
+    assert "could not establish" in reply.response_text
+    assert tr.calls == ([(SITE.capability_name, {"name": "North Point"})] if fault == "invented_field" else [])
+    assert not tr.fallback
+
+
+def test_full_plan_is_available_when_plain_columns_are_insufficient(tmp_path, monkeypatch):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    tr.replies = [classify(SITE), bind("Sample Hill"), {"field_paths": []}, proposal(SITE)]
+    tr.results = [dict(provider_id=SITE.provider_id, output={
+        "data": {"sites": [{"id": 28, "name": "Sample Hill"}]}, "coverage_complete": True,
+    }) for _ in range(2)]
+    result = flow.handle(turn("Find the site named Sample Hill and display its ID and name."))
+    assert not tr.replies and len(tr.inputs) == 4
+    assert tr.calls == [(SITE.capability_name, {"name": "Sample Hill"})] * 2
+    assert "Sample Hill" in result.response_text and not tr.fallback
+
+
+@pytest.mark.parametrize("kind", ["lookup_table", "other"])
+def test_missing_search_filter_cannot_become_collection(tmp_path, monkeypatch, kind):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    tr.replies = [dict(classify(BUNDLE), request_kind=kind), {"bindings": []}]
+    result = flow.handle(turn("Find service bundle North"))
+    assert "could not establish" in result.response_text
+    assert len(tr.inputs) == 2 and not tr.calls and not tr.fallback
+
+
+def test_explicit_unfiltered_collection_still_uses_full_plan(tmp_path, monkeypatch):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    tr.replies = [dict(classify(BUNDLE), request_kind="whole_collection"), {"bindings": []}, proposal(BUNDLE)]
+    tr.results = [dict(provider_id=BUNDLE.provider_id, output={
+        "data": {"items": [{"id": 14, "name": "Sample Hill"}]}, "coverage_complete": True,
+    }) for _ in range(2)]
+    result = flow.handle(turn("Show names and IDs of all service bundles."))
+    assert tr.calls == [(BUNDLE.capability_name, {})] * 2
+    assert "Sample Hill" in result.response_text and not tr.fallback
+
+
+def test_partial_grounding_rejects_all_before_first_probe(tmp_path, monkeypatch):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    labels = classify(SITE)["candidate_resources"] + classify(BUNDLE)["candidate_resources"]
+    tr.replies = [dict(classify(BUNDLE), candidate_resources=labels, request_kind="other"), {"bindings": []}, bind("North")]
+    result = flow.handle(turn("Show site and service bundle North."))
+    assert "could not establish" in result.response_text and not tr.calls and not tr.fallback
+
+
+@pytest.mark.parametrize("question", ["How many sites are named North?", "Which sites named North have ID over 5?"])
+def test_analytical_question_cannot_use_plain_columns(tmp_path, monkeypatch, question):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    tr.replies = [dict(classify(SITE), request_kind="other"), bind("North"), {"field_paths": ["id"]}]
+    tr.results = [dict(provider_id=SITE.provider_id, output={"data": {"sites": []}, "coverage_complete": True})]
+    result = flow.handle(turn(question))
+    assert "could not establish" in result.response_text
+    assert tr.calls == [(SITE.capability_name, {"name": "North"})] and not tr.fallback
+
+
+def test_plain_lookup_cannot_nominate_several_sources(tmp_path, monkeypatch):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    labels = classify(SITE)["candidate_resources"] + classify(BUNDLE)["candidate_resources"]
+    tr.replies = [dict(classify(SITE), candidate_resources=labels)]
+    result = flow.handle(turn("Which site is named North?"))
+    assert "could not establish" in result.response_text
+    assert len(tr.inputs) == 1 and not tr.calls and not tr.fallback
+
+
+@pytest.mark.parametrize("kind,value", [("lookup_table", None), ("other", "invented"),
+                                        ("whole_collection", "invented"), ("whole_collection", "North")])
+def test_collection_never_broadens_a_rejected_filter(tmp_path, monkeypatch, kind, value):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    company = resource("autotask", "service.company.search", "company")
+    tr.resources = tr.capabilities = (company,)
+    tr.replies = [
+        {"information_request": True, "request_kind": kind, "candidate_resources": ["company.search.0"]},
+        bind(value) if value else {"bindings": []},
+    ]
+    result = flow.handle(turn("Show the company North"))
+    assert "could not establish" in result.response_text
+    assert len(tr.inputs) == (1 if kind == "lookup_table" else 2) and not tr.calls and not tr.fallback
+
+
+def test_wrong_generic_resource_cannot_execute_a_plain_search(tmp_path, monkeypatch):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    endpoint = resource("datto_rmm", "management.endpoint.search", "endpoint")
+    tr.resources = tr.capabilities = (endpoint,)
+    tr.replies = [
+        {"information_request": True, "request_kind": "lookup_table",
+         "candidate_resources": ["endpoint.search.0"]}, bind("North Point"),
+    ]
+    result = flow.handle(turn("Which site is named North Point?"))
+    assert "could not establish" in result.response_text
+    assert len(tr.inputs) == 1 and not tr.calls and not tr.fallback

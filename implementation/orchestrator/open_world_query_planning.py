@@ -87,15 +87,59 @@ class OpenWorldQueryPlan:
 class OpenWorldQueryPlanner:
     client: StructuredOpenWorldPlanningClient
 
+    def _columns(self, human_text, catalog):
+        """Let one local source request plain columns without generating a whole expression tree."""
+        item, = catalog.resources
+        paths = list(dict.fromkeys(field.path for field in item.fields if field.path.strip()))
+        if not paths:
+            raise OpenWorldQueryPlanningError("no queryable columns")
+        result = self.client.complete(
+            system=(
+                "Choose the requested columns for a simple table from this one source. "
+                "Resource selection is already handled. Use exact field paths, only as requested. "
+                "Return an empty list for any further filtering, calculation, comparison, "
+                "ordering, aggregation, limits, relationships, or uncertainty."
+            ),
+            user=json.dumps({"question": human_text, "resources": catalog.model_context()},
+                            ensure_ascii=False, separators=(",", ":")),
+            schema={
+                "type": "object", "additionalProperties": False, "required": ["field_paths"],
+                "properties": {"field_paths": {
+                    "type": "array", "maxItems": min(16, len(paths)),
+                    "items": {"type": "string", "enum": paths},
+                }},
+            },
+            max_output_tokens=256,
+        )
+        fields = list(dict.fromkeys(result["field_paths"]))
+        if not fields:
+            return None
+        return {
+            "sources": [{"alias": "rows", "resource_handle": item.resource_handle, "field_paths": fields}],
+            "projections": [
+                {"name": path, "expression": {"kind": "field", "source": "rows", "field_path": path}}
+                for path in fields
+            ],
+            "answer_mode": "table",
+        }
+
     def plan(
         self,
         *,
         human_text: str,
         catalog: OpenWorldResourceCatalog,
+        compact_columns: bool = False,
     ) -> OpenWorldQueryPlan:
         resources = (
             catalog.model_context()
         )
+
+        if compact_columns and len(catalog.resources) == 1:
+            proposal = self._columns(human_text, catalog)
+            if proposal is not None:
+                lowered = _minimize_query_sources(_lower(proposal=proposal, catalog=catalog))
+                _validate_relational_topology(lowered)
+                return lowered
 
         previous_proposal = None
         validation_error = None
