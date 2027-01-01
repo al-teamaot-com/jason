@@ -16,6 +16,10 @@ SERVICES = [
     'rds',
     'backup',
     'ssm',
+    'route53',
+    'workspaces',
+    'invoicing',
+    'cloudwatch',
 ]
 
 

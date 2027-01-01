@@ -148,6 +148,10 @@ connectors:
       - rds
       - backup
       - ssm
+      - route53
+      - workspaces
+      - invoicing
+      - cloudwatch
     next:
       - openbao_role_binding
       - controlled_test_account

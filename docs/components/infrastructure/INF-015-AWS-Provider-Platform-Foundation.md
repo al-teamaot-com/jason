@@ -28,7 +28,7 @@ Every AWS provider request is scoped by:
 - requested Jason operation mode;
 - authority context/correlation ID supplied by the orchestrator.
 
-Account IDs are treated as canonical 12-digit identifiers. Organization IDs use the AWS Organizations `o-...` identifier.
+Account IDs are treated as canonical 12-digit identifiers. Organization IDs use the AWS Organizations `o-...` identifier. A verified standalone account uses an explicitly configured null organization binding, never a fabricated organization identifier; Organizations discovery is denied for that binding.
 
 For Organizations account normalization, use the current `State` field. Do not build new logic around the retiring `Status` field.
 
@@ -67,7 +67,17 @@ The initial review/read family includes:
 - S3 — buckets/location/versioning/public-access-block reads;
 - RDS — instances, clusters, snapshots;
 - Backup — vaults, recovery points, plans;
-- Systems Manager — managed-instance/compliance reads.
+- Systems Manager — managed-instance/compliance reads;
+- Route 53 — hosted-zone inventory, and record metadata for an explicitly configured zone;
+- WorkSpaces — workspace inventory;
+- Invoicing — exact-account monthly invoice summary inventory, only with a separately configured billing role;
+- CloudWatch — one explicitly selected metric, composite, or log alarm family (no metrics or log content).
+
+The internal `read_complete_inventory` adapter implements EC2 instance/volume, hosted-zone, WorkSpaces, invoice-summary, CloudWatch alarm-family, Backup vault/recent-job and exact-zone DNS record metadata collections with exact configured account/operation/region, same bound STS session identity, and bounded complete pagination. Its minimal normalized result omits raw provider bodies, tokens, credentials, users and URLs. Invoice summaries select and verify the BUYER receiver role and require that receiver and complete bill-source count identify the one bound account. The documented invoice service region us-east-1 must also be explicitly allowed. AWS only supports the receiver-role filter from June 2025; earlier periods are not admitted by this adapter. Aggregated payer invoices are denied until separately scoped and verified. A PDF retrieval action is **not** exposed; later integration must retrieve a verified exact invoice through a private, short-lived URL download with no URL persistence and use the existing governed invoice filing workflow.
+
+CloudWatch reports an explicit alarm family (never account-wide all-alarm coverage from one family), only alarm identity/state/actions-enabled, with no raw descriptions, reasons, actions, metrics or logs. Backup vault metadata reports the recovery-point count and explicit/unknown lock state, not recoverability. Recent Backup jobs require an exact created-after/before UTC window within the documented last 30 days, verify returned account, region via vault ARN and creation time; distinguish COMPLETED with SUCCESS, completed with issues, and unknown category. These do not prove restore success. Route 53 record metadata requires the trusted zone allowlist and a separate internal GetHostedZone readback on the same session. It validates record names against the observed zone, exhausts the composite name/type/identifier cursor, and excludes record values, alias targets and raw routing identifiers. Results include the precise selected alarm family, backup window or zone even when empty.
+
+This adapter has no live registration or credential acquisition. The trusted Central Orchestrator adapter must derive account/allowed-operation/region configuration from the authorized client boundary, use a verified short-lived broker session (no ambient SDK credential fallback), and preserve the existing secret/audit/evidence contracts. No approved live transport or role is implied by the tests. Existing SES is unchanged. No Cost Explorer calls or writes are enabled.
 
 This catalog is a governance allow-list, not a promise that every action is available in every AWS account. Account type, delegated-administrator status, region, service enablement, IAM policy, SCPs, and resource policies may further restrict execution.
 
