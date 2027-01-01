@@ -6996,7 +6996,11 @@ class OperationalAutonomyMaintenance:
                 raise OperationalAutonomyError("Low-disk cleanup diagnostic records are malformed")
         return parse_json_records(stdout)
 
-    def _low_disk_collect_evidence(self, work: OperationalWork) -> dict[str, Any]:
+    def _low_disk_collect_evidence(self, work: OperationalWork, drive: str) -> dict[str, Any]:
+        # The reviewed diagnostic commands and cleanup component are C:-specific;
+        # never present their results as root-cause evidence for another volume.
+        if drive != "C:":
+            raise OperationalAutonomyError("Low-disk root-cause diagnostics are not approved for this volume.")
         reads = (
             ("top_folders", TOP_FOLDER_COMMAND, 120),
             ("large_files", LARGE_FILE_COMMAND, 120),
@@ -7310,6 +7314,28 @@ class OperationalAutonomyMaintenance:
             return
 
         _target, used_threshold = disk_trigger(work.title)
+        if drive != "C:":
+            protected, _workstation = self._low_disk_endpoint_role(endpoint)
+            note = self._low_disk_note(
+                work, size=size, free=free, free_pct=free_pct, drive=drive,
+                findings=[
+                    f"{len(current_alerts)} authoritative open disk alert(s) for {drive}; "
+                    f"ticket threshold {used_threshold:g}% used.",
+                    "No volume-specific root-cause diagnostic has been approved for this drive.",
+                ],
+                health_text="",
+                recommendation_text=(f"Technician review of {drive} is required. "
+                    "No unattended cleanup is authorized for this volume."),
+                prior_count=0,
+                action="Verified exact volume capacity and current structured alert after the cleanup grace period.",
+                changes="None", state="human_review",
+            )
+            self._write_note(work, note, "Jason - Low Disk - Human Review Required")
+            self._persist_human_review_escalation(work, reason=(
+                f"Protected/server role; {drive} requires volume-specific technician review."
+                if protected else f"{drive} requires volume-specific technician review."
+            ))
+            return
         if current_alerts and used_threshold is not None and free_pct > 100.0 - used_threshold:
             self._persist_human_review_escalation(
                 work, reason="Low-disk monitor remains open despite healthy measured free space; no cleanup authorized.",
@@ -7342,7 +7368,7 @@ class OperationalAutonomyMaintenance:
             )
         )
 
-        evidence = self._low_disk_collect_evidence(work)
+        evidence = self._low_disk_collect_evidence(work, drive)
         health_risk, health_text = storage_health_summary(
             evidence["physical_disks"],
             evidence["reliability"],
@@ -7572,6 +7598,11 @@ class OperationalAutonomyMaintenance:
             self._persist_human_review_escalation(work, reason="Low-disk verification endpoint is not available or exact.")
             return
         _disk, size, free, free_pct, drive = self._low_disk_consistent_audit(work, endpoint)
+        if drive != "C:":
+            self._persist_human_review_escalation(
+                work, reason="Low-disk cleanup verification volume does not match the approved C: cleanup.",
+            )
+            return
         alerts = self._low_disk_open_alerts(work, drive)
         trigger_at = self._low_disk_ticket_trigger_at(work, ticket)
         gate = self._low_disk_resolution_gate(
@@ -7626,7 +7657,7 @@ class OperationalAutonomyMaintenance:
             )
             return
 
-        evidence = self._low_disk_collect_evidence(work)
+        evidence = self._low_disk_collect_evidence(work, drive)
         health_risk, health_text = storage_health_summary(
             evidence["physical_disks"],
             evidence["reliability"],
