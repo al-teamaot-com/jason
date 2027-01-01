@@ -887,3 +887,37 @@ def test_premerge_native_release_full_readonly_stage_replay(monkeypatch, tmp_pat
         for c in commands
     )
     assert not (tmp_path / "eligible.json").exists()
+
+
+def test_local_reader_live_exact_flag_guard():
+    from tools.scoped_backport_coordinated_host import check_reader_original_environment
+    from tools.scoped_backport_release import ScopedBackportDenied
+    from copy import deepcopy
+    import pytest
+    valid = {"Config": {"Env": [
+        "JASON_UNIVERSAL_QUERY_ENABLED=false",
+        "JASON_CONVERSATION_EXPERIENCE_ENABLED=true",
+        "JASON_HOSTED_SEMANTICS_ENABLED=false",
+        "JASON_HOSTED_CONVERSATION_ENABLED=false",
+        "JASON_OLLAMA_MODEL=qwen3:1.7b",
+        "UNRELATED_SETTING=preserved",
+    ]}}
+    check_reader_original_environment(valid)
+    for extra in ("JASON_PERMISSIVE_DRMM_BASELINE_ENABLED=true", "JASON_PERMISSIVE_DRMM_BASELINE_ENABLED=false",
+                  "JASON_OPEN_WORLD_QUERY_ENABLED=false", "JASON_INVESTIGATION_LOOP_ENABLED=false",
+                  "JASON_EXTENDED_OLLAMA_MODEL=", "JASON_OLLAMA_URL=http://unreviewed:11434",
+                  "JASON_UNIVERSAL_QUERY_ENABLED=true"):
+        changed = deepcopy(valid)
+        changed["Config"]["Env"].append(extra)
+        with pytest.raises(ScopedBackportDenied):
+            check_reader_original_environment(changed)
+    for index in range(5):
+        changed = deepcopy(valid)
+        del changed["Config"]["Env"][index]
+        with pytest.raises(ScopedBackportDenied):
+            check_reader_original_environment(changed)
+
+    changed = deepcopy(valid)
+    changed["Config"]["Env"][1] = "JASON_CONVERSATION_EXPERIENCE_ENABLED=false"
+    with pytest.raises(ScopedBackportDenied):
+        check_reader_original_environment(changed)
