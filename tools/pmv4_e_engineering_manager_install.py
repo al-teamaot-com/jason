@@ -1095,6 +1095,7 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
              and not supporting_files
              and (not recovery or operation_profile in ("engineering-retirement-v1",
                                                           "retired-manager-refresh-v1",
+                                                          "retired-manager-advance-v2",
                                                           "native-readback-adoption-v1",
                                                           "normal-release-channel-v1")),
              "RETENTION_SOURCE_PROFILE")
