@@ -7976,3 +7976,84 @@ def test_mismatched_deferred_work_never_writes_other_ticket(tmp_path, status):
     assert store.get(140933) is None and store.get(140999)==other
     assert actions.calls==[]
     store.close()
+
+
+def test_low_disk_non_c_volume_review_uses_only_exact_audit_and_open_alert(tmp_path):
+    original = low_disk_candidate()
+    title = original.context["title"].replace("C: Drive", "E: Drive")
+    selected = replace(original, context={**original.context, "title": title})
+
+    class NonCReads(LowDiskReads):
+        def __init__(self):
+            super().__init__(protected=True, free_gib=125)
+            self.probes = []
+            self.alert_data_override = {
+                "items": [{"alertUid": "synthetic-e-open", "resolved": False,
+                    "alertContext": {"@class": "perf_disk_usage_ctx", "diskName": "E:",
+                                     "thresholdType": "PERCENT", "threshold": 90},
+                    "alertSourceInfo": {"deviceUid": "disk-device-1"}}],
+                "pageDetails": {"count": 1, "totalCount": 1, "nextPageUrl": None},
+            }
+
+        def execute(self, capability, arguments):
+            if capability == "service.ticket.read" and arguments.get("ticket_id") == 141100:
+                return {"status": "succeeded", "evidence": {"data": {"items": [{
+                    "id": 141100, "companyID": 597, "configurationItemID": 280,
+                    "title": title, "status": "Complete",
+                }]}}}
+            if capability == "endpoint.powershell.read":
+                self.probes.append(arguments["command"])
+                raise TimeoutError("synthetic C-only diagnostic timeout")
+            result = super().execute(capability, arguments)
+            if capability == "endpoint.audit.read":
+                result["evidence"]["audit"]["logicalDisks"].append({
+                    "description": "Local Fixed Disk", "diskIdentifier": "E:",
+                    "freespace": 67 * 1024**3, "size": 1000 * 1024**3,
+                })
+            return result
+
+    reads = NonCReads()
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.queue_source = QueueSource(selected)
+    store.put(OperationalWork(ticket_id=141100, ticket_number="T20260101.0001", title=title,
+        playbook_id="low_disk_space", source_queue="Monitoring Alert", company_id=597,
+        configuration_item_id=280, device_uid="disk-device-1", hostname="GAI-LT2830", phase="blocked"))
+    worker.tick()
+    first = store.get(141101)
+    assert first.phase == "waiting_recheck:low_disk_investigate"
+    assert "low_disk_healthy_audit_at" not in first.last_reason and "low_disk_repeat_of" not in first.last_reason
+    _expire_low_disk_grace(store)
+    worker.tick()
+    final = store.get(141101)
+    assert final.phase == "escalated" and "E: requires volume-specific technician review" in final.last_reason
+    assert "low_disk_repeat_of" not in final.last_reason and store.get(141100).phase == "blocked"
+    assert reads.probes == []  # C diagnostics would time out; never run them for E.
+    assert not any(cap == "automation.component.execute" for _,cap,_ in actions.calls)
+    notes = [args["payload"]["description"] for _,cap,args in actions.calls if cap == "service.ticket.note.create"]
+    assert any("E: has 67.0 GB free of 1000.0 GB (6.7% free)" in body and
+               "1 authoritative open disk alert(s) for E:" in body and
+               "No volume-specific root-cause diagnostic" in body for body in notes)
+    assert all("C:\\" not in body and "synthetic C-only diagnostic timeout" not in body for body in notes)
+    updates = [args["payload"] for _,cap,args in actions.calls if cap == "service.ticket.update"]
+    assert {"id": 141101, "queueID": "Help Desk I", "status": "Human Review"} in updates
+    assert not any(row.get("status") == "Complete" for row in updates)
+    assert not any(row.get("id") == 141100 for row in updates)
+
+    # A separate ticket with a delivery error is not linked to the disk
+    # incident, and a retryable provider failure is not a completion.
+    unrelated = candidate()
+    blocked = OperationalWork(ticket_id=int(unrelated.resource_id),
+        ticket_number=unrelated.context["ticketNumber"], title=unrelated.context["title"],
+        playbook_id="datto_edr_av", source_queue="Monitoring Alert", company_id=507,
+        configuration_item_id=1583, device_uid="other-synthetic-device", hostname="PC-1",
+        phase="blocked", last_reason="PROVIDER_HTTP_STATUS_503")
+    store.put(blocked)
+    worker._synchronize_blocked_ticket_lifecycle(blocked, unrelated)
+    assert store.get(blocked.ticket_id).phase == "blocked"
+    assert store.get(blocked.ticket_id).last_reason == "PROVIDER_HTTP_STATUS_503"
+    assert store.get(141101).phase == "escalated"
+    assert any(args["payload"] == {"id": blocked.ticket_id,"status":"On Hold"}
+        for _,cap,args in actions.calls if cap=="service.ticket.update")
+    assert not any(args["payload"].get("status")=="Complete"
+        for _,cap,args in actions.calls if cap=="service.ticket.update")
+    store.close()
