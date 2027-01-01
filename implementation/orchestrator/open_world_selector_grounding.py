@@ -157,7 +157,8 @@ class OpenWorldGroundedSelectorResolver:
                 # A candidate resource whose selector cannot be safely
                 # grounded is simply ineligible for this turn. One rejected
                 # candidate must not abort other independently executable
-                # governed resources.
+                # governed resources. Remove any provisionally eligible collections too.
+                eligible = [item for item in eligible if item not in resources]
                 continue
 
             if not isinstance(

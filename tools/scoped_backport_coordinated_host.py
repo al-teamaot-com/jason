@@ -665,6 +665,32 @@ def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
     })
 
 
+def check_reader_original_environment(item: Mapping) -> None:
+    # Do not disclose any values: inspect only the exact local reader settings.
+    values = {}
+    for entry in item["Config"].get("Env") or []:
+        key, sep, value = entry.partition("=")
+        if not sep or key in values:
+            deny("LOCAL_READER_ENVIRONMENT_AMBIGUOUS")
+        values[key] = value
+    expected = {
+        co.READER_ENV_KEY: "false",
+        "JASON_CONVERSATION_EXPERIENCE_ENABLED": "true",
+        "JASON_HOSTED_SEMANTICS_ENABLED": "false",
+        "JASON_HOSTED_CONVERSATION_ENABLED": "false",
+        "JASON_OLLAMA_MODEL": "qwen3:1.7b",
+    }
+    if any(values.get(key) != value for key, value in expected.items()):
+        deny("LOCAL_READER_ORIGINAL_ENVIRONMENT")
+    if any(key in values for key in ("JASON_PERMISSIVE_DRMM_BASELINE_ENABLED",
+                                     "JASON_INVESTIGATION_LOOP_ENABLED",
+                                     "JASON_OPEN_WORLD_QUERY_ENABLED",
+                                     "JASON_EXTENDED_OLLAMA_MODEL")):
+        deny("LOCAL_READER_ALTERNATE_ROUTE")
+    if values.get("JASON_OLLAMA_URL", "http://jason-ollama:11434") != "http://jason-ollama:11434":
+        deny("LOCAL_READER_OLLAMA_ENDPOINT")
+
+
 def owner_uat_environment(repo: Path, manifest: Mapping, *, now: datetime) -> dict[str, dict[str, str]]:
     """Admit only the source-pinned nonexecuting canary, never arbitrary env or mounts."""
     projections = manifest["projections"]
@@ -1189,6 +1215,8 @@ class CoordinatedHost(NativeScopedBackportHost):
                         or info.st_gid != 1000 or stat.S_IMODE(info.st_mode) != 0o640
                         or info.st_nlink != 1 or not 0 < info.st_size <= 8192):
                     deny("MAIL_READ_OPENBAO_CREDENTIAL_CUSTODY")
+        elif manifest["profile"] == co.READER_PROFILE:
+            self.canary_environment = co.reader_environment(manifest)
         elif manifest["profile"] == FINANCE_LORI_PROFILE:
             self.canary_environment = finance_lori_policy_environment(self.repo, manifest)
         elif manifest["standing_authority"] is True:
@@ -1212,6 +1240,8 @@ class CoordinatedHost(NativeScopedBackportHost):
             if not exact_original(item, t) or inspect_container(self._rollback_name(name, manifest)) is not None:
                 deny("COORDINATED_ORIGINAL_IDENTITY_OR_RETAINED_NAME")
             assert_healthy(item, name)
+            if manifest["profile"] == co.READER_PROFILE:
+                check_reader_original_environment(item)
             self.original_configs[name] = config_fingerprint(item)
             environment = self.canary_environment.get(name)
             self.candidate_configs[name] = config_fingerprint(
