@@ -67,6 +67,9 @@ from .low_disk_analysis import (
     VSS_COMMAND,
     artifact_bytes,
     choose_cleanup,
+    disk_trigger,
+    exact_open_disk_alerts,
+    volume_bytes,
     numeric,
     parse_json_records,
     recommendation,
@@ -660,6 +663,29 @@ class SQLiteOperationalWorkStore:
             "ORDER BY updated_at,ticket_id"
         ).fetchall()
         return tuple(self._row(row) for row in rows)
+
+    def list_prior_low_disk_incidents(self, work: OperationalWork) -> tuple[OperationalWork, ...]:
+        """Select an earlier, exact-scope unresolved primary; preserve ongoing work."""
+        rows = self._connection.execute(
+            "SELECT work.*, (SELECT MIN(occurred_at) FROM autonomy_ticket_activity "
+            "WHERE ticket_id=work.ticket_id) AS first_event "
+            "FROM autonomy_operational_work AS work WHERE playbook_id=? "
+            "AND company_id=? AND configuration_item_id=? AND device_uid=? "
+            "AND phase!='complete' AND last_reason NOT LIKE 'low_disk_repeat_of=%' "
+            "ORDER BY CASE WHEN repair_attempts>0 OR job_uid IS NOT NULL THEN 0 ELSE 1 END, "
+            "COALESCE(first_event,updated_at),ticket_id LIMIT 51",
+            (LOW_DISK_SCOPE.playbook_id, work.company_id, work.configuration_item_id, work.device_uid),
+        ).fetchall()
+        if len(rows) > 50:
+            raise OperationalAutonomyError("Prior low-disk incident inventory is incomplete")
+        target, _ = disk_trigger(work.title)
+        prior = []
+        for row in rows:
+            if row["ticket_id"] == work.ticket_id:
+                return tuple(prior)
+            if target is not None and disk_trigger(str(row["title"]))[0] == target:
+                prior.append(self._row(row))
+        raise OperationalAutonomyError("Current low-disk incident is not durably recorded")
 
     def list_notification_blocked(self, *, limit: int = 8) -> tuple[OperationalWork, ...]:
         # Reconcile verified Autotask completions stranded by prior Teams
@@ -1903,7 +1929,17 @@ class OperationalAutonomyMaintenance:
                     "page_size": 100,
                 },
             )
-        except Exception:
+        except Exception as exc:
+            # Expose only a bounded canonical reason, never raw provider error
+            # text (which can contain credentials or client payloads).
+            code = None
+            if isinstance(exc, OperationalAutonomyError):
+                match = re.fullmatch(r"governed read failed: ([A-Z][A-Z0-9_]{0,63})", str(exc))
+                if match:
+                    code = match.group(1)
+            if code is None:
+                error_type = type(exc).__name__
+                code = error_type if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_type) else "READ_FAILED"
             return DebAssetSelection(
                 state=DebAvailabilityState.UNAVAILABLE,
                 hostname=hostname,
@@ -1912,7 +1948,7 @@ class OperationalAutonomyMaintenance:
                 selected_asset_id=None,
                 selected_status=None,
                 activity_at=None,
-                reason="DEB availability read failed or is unavailable.",
+                reason=f"DEB availability read failed or is unavailable. ErrorCode={code}.",
             )
         items = data.get("items")
         if not isinstance(items, list):
@@ -4588,6 +4624,24 @@ class OperationalAutonomyMaintenance:
             )
         return ci_id
 
+    @staticmethod
+    def _backupiq_asset_hint(description: str) -> str | None:
+        """Use the explicit provider Asset field, including letter-only names.
+
+        Do not turn arbitrary prose or an ambiguous field into a device identity.
+        The caller must still prove one exact governed endpoint/client/CI.
+        """
+        fields = re.findall(r"^[ \t]*Asset[ \t]*:[ \t]*([^\r\n;]*)", description, re.IGNORECASE | re.MULTILINE)
+        if not fields:
+            return None
+        names = [field.strip() for field in fields]
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name)
+               or not any(ch.isalpha() for ch in name) for name in names):
+            raise OperationalAutonomyError("BackupIQ Asset field is malformed; exact asset identity required")
+        if len({name.casefold() for name in names}) != 1:
+            raise OperationalAutonomyError("BackupIQ Asset fields are ambiguous; exact asset identity required")
+        return names[0]
+
     def _associate_backupiq_unassigned_ticket_device(
         self, *, candidate, scope: PlaybookScope
     ) -> tuple[int, int] | None:
@@ -4605,12 +4659,13 @@ class OperationalAutonomyMaintenance:
             )
         )
         hints: list[str] = []
-        structured_hostname = self._structured_ticket_hostname(
+        explicit_asset = self._backupiq_asset_hint(str(candidate.context.get("description") or ""))
+        structured_hostname = explicit_asset or self._structured_ticket_hostname(
             str(candidate.context.get("title") or "")
         )
         if structured_hostname:
             hints.append(structured_hostname)
-        for token in re.findall(r"\b[A-Za-z0-9][A-Za-z0-9._-]{2,62}\b", material):
+        for token in (() if explicit_asset else re.findall(r"\b[A-Za-z0-9][A-Za-z0-9._-]{2,62}\b", material)):
             if not any(ch.isalpha() for ch in token) or not any(ch.isdigit() for ch in token):
                 continue
             if token.casefold() not in {item.casefold() for item in hints}:
@@ -4724,7 +4779,9 @@ class OperationalAutonomyMaintenance:
         self, *, candidate, scope: PlaybookScope, company_id: int
     ) -> int:
         title = str(candidate.context.get("title") or "")
-        structured_hostname = self._structured_ticket_hostname(title)
+        explicit_asset = (self._backupiq_asset_hint(str(candidate.context.get("description") or ""))
+                          if scope.playbook_id == BACKUPIQ_SCOPE.playbook_id else None)
+        structured_hostname = explicit_asset or self._structured_ticket_hostname(title)
         if structured_hostname:
             data = self._read_data(
                 "service.configuration.search",
@@ -4795,7 +4852,7 @@ class OperationalAutonomyMaintenance:
         hints: list[str] = []
         if structured_hostname:
             hints.append(structured_hostname)
-        for token in re.findall(r"\b[A-Za-z0-9][A-Za-z0-9._-]{2,62}\b", material):
+        for token in (() if explicit_asset else re.findall(r"\b[A-Za-z0-9][A-Za-z0-9._-]{2,62}\b", material)):
             if not any(ch.isalpha() for ch in token) or not any(ch.isdigit() for ch in token):
                 continue
             normalized = token.casefold()
@@ -4976,6 +5033,10 @@ class OperationalAutonomyMaintenance:
         )
         if not hostname:
             raise OperationalAutonomyError("configuration lacks DRMM hostname evidence")
+        if scope.playbook_id == BACKUPIQ_SCOPE.playbook_id:
+            asset_hint = self._backupiq_asset_hint(str(ticket.get("description") or ""))
+            if asset_hint is not None and asset_hint.casefold() != endpoint_hostname.casefold():
+                raise OperationalAutonomyError("BackupIQ Asset field does not match the verified DRMM endpoint")
 
         work = OperationalWork(
             ticket_id=ticket_id,
@@ -5123,20 +5184,16 @@ class OperationalAutonomyMaintenance:
 
         if work.playbook_id == LOW_DISK_SCOPE.playbook_id:
             if work.phase == "low_disk_investigate":
-                self._investigate_low_disk(work)
+                self._investigate_low_disk(work, ticket)
                 return
             if work.phase == "low_disk_sysmon_cleanup_dispatch":
-                self._dispatch_component(
-                    work,
-                    LOW_DISK_SYSMON_CLEANUP_NAME,
-                    "low_disk_cleanup_wait",
-                )
+                self._dispatch_low_disk_cleanup(work, ticket)
                 return
             if work.phase == "low_disk_cleanup_wait":
                 self._poll_low_disk_cleanup(work)
                 return
             if work.phase == "low_disk_verify":
-                self._verify_low_disk_cleanup(work)
+                self._verify_low_disk_cleanup(work, ticket)
                 return
 
         if work.playbook_id == VULSCAN_SCOPE.playbook_id:
@@ -6558,23 +6615,147 @@ class OperationalAutonomyMaintenance:
         self._write_note(work, note, "Jason - Autonomous VulScan Diagnostic")
         self._persist_human_review_escalation(work, reason=reason)
 
-    def _low_disk_open_alerts(self, work: OperationalWork) -> list[Mapping[str, Any]]:
+    def _low_disk_link_repeat(self, work: OperationalWork) -> bool:
+        """One primary investigation per exact unresolved client/device/volume.
+
+        Do not automatically resolve a repeated PSA ticket. Link it to the
+        existing open incident and hand it off without another cleanup or
+        independent diagnostic run. Provider ticket creation stays unchanged.
+        """
+        for primary in self.store.list_prior_low_disk_incidents(work):
+            data = self._read_data("service.ticket.read", {"ticket_id": primary.ticket_id})
+            record = GovernedAutonomyActionPort._ticket_record_from_output(data, ticket_id=primary.ticket_id)
+            if (record is None or str(record.get("id")) != str(primary.ticket_id)
+                or self._company_id(record.get("companyID")) != work.company_id
+                or str(record.get("configurationItemID")) != str(work.configuration_item_id)
+                or disk_trigger(str(record.get("title") or ""))[0] != disk_trigger(work.title)[0]):
+                raise OperationalAutonomyError("Prior low-disk incident identity is unverified")
+            status = record.get("status")
+            if isinstance(status, bool) or not isinstance(status, (int, str)) or not str(status).strip():
+                raise OperationalAutonomyError("Prior low-disk incident status is unverified")
+            label = str(status).strip().casefold()
+            if label.isdigit():
+                resolver = getattr(self.queue_source, "resolve_status_label", None)
+                label = str(resolver(status) or "").strip().casefold() if callable(resolver) else ""
+            if label in {"complete", "completed", "closed", "cancelled", "canceled"}:
+                if primary.job_uid:
+                    raise OperationalAutonomyError(
+                        "Prior low-disk incident has an unresolved retained provider job despite PSA closure"
+                    )
+                continue
+            if label not in {"new", "in progress", "human review", "on hold", "waiting device access",
+                             "updated by email", "updated by email - client", "updated by aot", "emergency"} or record.get("completedDate"):
+                raise OperationalAutonomyError("Prior low-disk incident open status is unverified")
+            target, _ = disk_trigger(work.title)
+            self._write_note(
+                work,
+                f"Repeated low-disk alert on exact device/volume {target}; primary unresolved incident "
+                f"{primary.ticket_number}. No additional cleanup or resolution claimed; "
+                "review this repeat with the primary incident.",
+                "Jason - Low Disk - Repeat Linked",
+            )
+            self._persist_human_review_escalation(
+                work, reason=f"low_disk_repeat_of={primary.ticket_id}; linked to unresolved primary without another repair.",
+            )
+            return True
+        return False
+
+    def _low_disk_open_alerts(self, work: OperationalWork, drive: str) -> list[Mapping[str, Any]]:
         current = self._read_data(
             "endpoint.alert.search",
             {"resource_id": work.device_uid, "status": "open"},
         )
-        items = current.get("items")
-        if not isinstance(items, list):
-            items = current.get("alerts")
-        if not isinstance(items, list):
-            return []
-        return [
-            item
-            for item in items
-            if isinstance(item, Mapping)
-            and "low disk"
-            in json.dumps(item, sort_keys=True, default=str).casefold()
-        ]
+        try:
+            return exact_open_disk_alerts(current, work.device_uid, drive)
+        except ValueError as exc:
+            raise OperationalAutonomyError(str(exc)) from exc
+
+    def _low_disk_audit_time(self, endpoint: Mapping[str, Any]) -> datetime | None:
+        value = endpoint.get("last_audit", endpoint.get("lastAuditDate"))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                return None
+        return self._parse_iso_timestamp(value)
+
+    @staticmethod
+    def _low_disk_exact_endpoint(work: OperationalWork, endpoint: Mapping[str, Any]) -> bool:
+        uid = str(endpoint.get("resource_id") or endpoint.get("uid") or endpoint.get("deviceUid") or "").strip()
+        name = str(endpoint.get("hostname") or endpoint.get("hostName") or endpoint.get("name") or "").strip()
+        return uid == work.device_uid and name.casefold() == work.hostname.casefold() and endpoint.get("online") is True
+
+    def _low_disk_consistent_audit(
+        self, work: OperationalWork, endpoint: Mapping[str, Any],
+    ) -> tuple[Mapping[str, Any], float, float, float, str]:
+        baseline = self._low_disk_volume_baseline(work)
+        after = self._read_record("endpoint.device.read", {"resource_id": work.device_uid})
+        before_time = self._low_disk_audit_time(endpoint)
+        if (not self._low_disk_exact_endpoint(work, after) or before_time is None
+            or self._low_disk_audit_time(after) != before_time):
+            raise OperationalAutonomyError("Low-disk audit identity or timestamp changed during verification")
+        return baseline
+
+    def _low_disk_ticket_trigger_at(self, work: OperationalWork, ticket: Mapping[str, Any]) -> datetime | None:
+        if ticket.get("configurationItemID") in (None, "", 0, "0"):
+            # Admission may have just associated the exact CI. Re-read the PSA
+            # rather than trusting the pre-association queue snapshot.
+            data = self._read_data("service.ticket.read", {"ticket_id": work.ticket_id})
+            record = GovernedAutonomyActionPort._ticket_record_from_output(data, ticket_id=work.ticket_id)
+            if record is None:
+                raise OperationalAutonomyError("Low-disk associated ticket readback is unavailable")
+            ticket = record
+        if (str(ticket.get("id")) != str(work.ticket_id)
+            or self._company_id(ticket.get("companyID")) != work.company_id
+            or str(ticket.get("configurationItemID")) != str(work.configuration_item_id)
+            or disk_trigger(str(ticket.get("title") or "")) != disk_trigger(work.title)):
+            raise OperationalAutonomyError("Low-disk ticket identity, volume or threshold changed")
+        return self._parse_iso_timestamp(ticket.get("createDate"))
+
+    @staticmethod
+    def _low_disk_clear_healthy_marker(reason: str) -> str:
+        return re.sub(r"(?:^|; )low_disk_healthy_audit_at=[^;]+;?", "", reason).strip("; ")
+
+    def _low_disk_resolution_gate(
+        self, work: OperationalWork, *, endpoint: Mapping[str, Any],
+        drive: str, free_pct: float, alerts: list[Mapping[str, Any]],
+        resume_phase: str, not_before: datetime | None = None,
+    ) -> str:
+        """Persist one healthy audit and require a second, fresh sustained reading.
+
+        Reuse the existing 15-minute monitor-propagation window and the
+        threshold in the exact original alert. Never turn absence of evidence
+        into completion or use a fixed invented capacity threshold.
+        """
+        target, threshold = disk_trigger(work.title)
+        if target != drive or threshold is None or not_before is None:
+            return "unverified"
+        audit_at = self._low_disk_audit_time(endpoint)
+        now = datetime.now(timezone.utc)
+        if (audit_at is None or audit_at > now
+            or (now - audit_at).total_seconds() > LOW_DISK_GRACE_SECONDS
+            or (not_before is not None and audit_at <= not_before)):
+            return "unverified"
+        if alerts or free_pct <= 100.0 - threshold:
+            return "unhealthy"
+        match = re.search(r"low_disk_healthy_audit_at=([^;,]+),([A-Z]:),(\d+(?:\.\d+)?)", work.last_reason)
+        first = self._parse_iso_timestamp(match.group(1)) if match else None
+        if first is not None:
+            if (match.group(2) != drive or float(match.group(3)) != threshold
+                or audit_at < first or first > now or first <= not_before):
+                return "unverified"
+            if (now - first).total_seconds() > 2 * LOW_DISK_GRACE_SECONDS:
+                return "unverified"
+            if (audit_at - first).total_seconds() >= LOW_DISK_GRACE_SECONDS:
+                return "healthy"
+        else:
+            first = audit_at
+        reason = self._low_disk_clear_healthy_marker(work.last_reason)
+        self.store.put(self._replace(
+            work, phase=f"waiting_recheck:{resume_phase}",
+            last_reason=f"{reason}; low_disk_healthy_audit_at={first.isoformat()},{drive},{threshold}".lstrip("; "),
+        ))
+        return "waiting"
 
     def _low_disk_powershell_records(
         self,
@@ -6582,6 +6763,7 @@ class OperationalAutonomyMaintenance:
         command: str,
         *,
         timeout_seconds: int = 60,
+        require_json: bool = False,
     ) -> list[dict[str, Any]]:
         data = self._read_data(
             "endpoint.powershell.read",
@@ -6592,9 +6774,21 @@ class OperationalAutonomyMaintenance:
             },
         )
         stdout = data.get("stdout") or data.get("text") or ""
+        if require_json:
+            try:
+                raw = json.loads(stdout)
+            except (TypeError, ValueError) as exc:
+                raise OperationalAutonomyError("Low-disk cleanup diagnostic JSON is unverified") from exc
+            if not isinstance(raw, Mapping) and (
+                    not isinstance(raw, list) or not all(isinstance(row, Mapping) for row in raw)):
+                raise OperationalAutonomyError("Low-disk cleanup diagnostic records are malformed")
         return parse_json_records(stdout)
 
-    def _low_disk_collect_evidence(self, work: OperationalWork) -> dict[str, Any]:
+    def _low_disk_collect_evidence(self, work: OperationalWork, drive: str) -> dict[str, Any]:
+        # The reviewed diagnostic commands and cleanup component are C:-specific;
+        # never present their results as root-cause evidence for another volume.
+        if drive != "C:":
+            raise OperationalAutonomyError("Low-disk root-cause diagnostics are not approved for this volume.")
         reads = (
             ("top_folders", TOP_FOLDER_COMMAND, 120),
             ("large_files", LARGE_FILE_COMMAND, 120),
@@ -6659,27 +6853,24 @@ class OperationalAutonomyMaintenance:
                 "Low-disk endpoint audit contained no logical-disk evidence."
             )
         fixed = [
-            disk
-            for disk in logical_disks
+            disk for disk in logical_disks
             if isinstance(disk, Mapping)
             and str(disk.get("description") or "").casefold() == "local fixed disk"
         ]
-        candidates = fixed or [
-            disk for disk in logical_disks if isinstance(disk, Mapping)
-        ]
-        disk = min(
-            candidates,
-            key=lambda item: (
-                (numeric(item.get("freespace")) / numeric(item.get("size")))
-                if numeric(item.get("size")) > 0
-                else 1.0
-            ),
-        )
-        size = numeric(disk.get("size"))
-        free = numeric(disk.get("freespace"))
-        free_pct = (free / size * 100.0) if size > 0 else 0.0
-        drive = str(disk.get("diskIdentifier") or "unknown")
-        return disk, size, free, free_pct, drive
+        target, _threshold = disk_trigger(work.title)
+        choices = [disk for disk in fixed if target is None or
+                   str(disk.get("diskIdentifier") or "").upper() == target]
+        if len(choices) != 1:
+            raise OperationalAutonomyError("Affected low-disk volume is not uniquely identified.")
+        disk = choices[0]
+        drive = str(disk.get("diskIdentifier") or "").upper()
+        if not re.fullmatch(r"[A-Z]:", drive):
+            raise OperationalAutonomyError("Affected low-disk volume has invalid identity.")
+        try:
+            size, free = volume_bytes(disk)
+        except ValueError as exc:
+            raise OperationalAutonomyError(str(exc)) from exc
+        return disk, size, free, free / size * 100.0, drive
 
     def _low_disk_note(
         self,
@@ -6729,7 +6920,74 @@ class OperationalAutonomyMaintenance:
         )
         return "\n".join(lines)
 
-    def _investigate_low_disk(self, work: OperationalWork) -> None:
+    @staticmethod
+    def _low_disk_endpoint_role(endpoint: Mapping[str, Any]) -> tuple[bool, bool]:
+        """Return protected and positively identified workstation flags."""
+        role = endpoint.get("device_type")
+        role_text = (
+            json.dumps(role, sort_keys=True, default=str)
+            if isinstance(role, (Mapping, list))
+            else str(role or "")
+        )
+        role_material = (
+            f"{role_text} "
+            f"{endpoint.get('operating_system') or endpoint.get('operatingSystem') or ''}"
+        ).casefold()
+        protected = any(
+            token in role_material
+            for token in (
+                "server",
+                "domain controller",
+                "hyper-v",
+                "hyperv",
+                "database",
+                "backup repository",
+            )
+        )
+        workstation = any(token in role_material for token in
+                          ("workstation", "desktop", "laptop", "notebook", "windows 10", "windows 11"))
+        return protected, workstation
+
+    def _dispatch_low_disk_cleanup(self, work: OperationalWork, ticket: Mapping[str, Any]) -> None:
+        """Revalidate a durable, exact scoped selection before any cleanup dispatch."""
+        target, threshold = disk_trigger(work.title)
+        match = re.fullmatch(r"Selected approved cleanup target=sysmon; low_disk_dispatch_audit_at=([^;,]+),C:,(\d+(?:\.\d+)?)", work.last_reason)
+        selected_at = self._parse_iso_timestamp(match.group(1)) if match else None
+        trigger_at = self._low_disk_ticket_trigger_at(work, ticket)
+        now = datetime.now(timezone.utc)
+        if (work.repair_attempts != 0 or work.job_uid or work.component_uid or target != "C:"
+                or threshold is None or selected_at is None or trigger_at is None
+                or float(match.group(2)) != threshold or not trigger_at < selected_at <= now
+                or (now - selected_at).total_seconds() > LOW_DISK_GRACE_SECONDS):
+            raise OperationalAutonomyError("Low-disk cleanup dispatch lacks a fresh exact scoped selection")
+        if self._low_disk_link_repeat(work):
+            return
+        endpoint = self._read_record("endpoint.device.read", {"resource_id": work.device_uid})
+        if not self._low_disk_exact_endpoint(work, endpoint):
+            raise OperationalAutonomyError("Low-disk cleanup dispatch endpoint identity or availability unverified")
+        protected, workstation = self._low_disk_endpoint_role(endpoint)
+        if protected or not workstation:
+            raise OperationalAutonomyError("Low-disk cleanup dispatch requires an exact unprotected workstation")
+        _disk, _size, _free, free_pct, drive = self._low_disk_consistent_audit(work, endpoint)
+        audited_at = self._low_disk_audit_time(endpoint)
+        current_alerts = self._low_disk_open_alerts(work, drive)
+        now = datetime.now(timezone.utc)
+        if (drive != "C:" or audited_at is None or not selected_at <= audited_at <= now
+                or (now - audited_at).total_seconds() > LOW_DISK_GRACE_SECONDS
+                or free_pct > 100.0 - threshold or not current_alerts):
+            raise OperationalAutonomyError("Low-disk cleanup dispatch lacks fresh matching open alert and unhealthy capacity")
+        # The exact cleanup target and absence of active service dependencies
+        # are rechecked, not inferred from an earlier selection note.
+        sysmon = self._low_disk_powershell_records(work, SYSMON_COMMAND, require_json=True)
+        dependencies = self._low_disk_powershell_records(work, SYSMON_DEPENDENCY_COMMAND, require_json=True)
+        cleanup_kind, _ = choose_cleanup(sysmon=sysmon, sysmon_dependencies=dependencies,
+                                         software_distribution=[], storage_health_risk=False)
+        if (cleanup_kind != "sysmon"
+                or (datetime.now(timezone.utc) - audited_at).total_seconds() > LOW_DISK_GRACE_SECONDS):
+            raise OperationalAutonomyError("Low-disk cleanup target or dependency evidence changed before dispatch")
+        self._dispatch_component(work, LOW_DISK_SYSMON_CLEANUP_NAME, "low_disk_cleanup_wait")
+
+    def _investigate_low_disk(self, work: OperationalWork, ticket: Mapping[str, Any]) -> None:
         endpoint = self._read_record(
             "endpoint.device.read", {"resource_id": work.device_uid}
         )
@@ -6769,9 +7027,18 @@ class OperationalAutonomyMaintenance:
             )
             return
 
-        _disk, size, free, free_pct, drive = self._low_disk_volume_baseline(work)
-        current_alerts = self._low_disk_open_alerts(work)
-        if not current_alerts:
+        trigger_at = self._low_disk_ticket_trigger_at(work, ticket)
+        if self._low_disk_link_repeat(work):
+            return
+        _disk, size, free, free_pct, drive = self._low_disk_consistent_audit(work, endpoint)
+        current_alerts = self._low_disk_open_alerts(work, drive)
+        gate = self._low_disk_resolution_gate(
+            work, endpoint=endpoint, drive=drive, free_pct=free_pct,
+            alerts=current_alerts, resume_phase="low_disk_investigate", not_before=trigger_at,
+        )
+        if gate == "waiting":
+            return
+        if gate == "healthy":
             note = self._low_disk_note(
                 work,
                 size=size,
@@ -6786,8 +7053,8 @@ class OperationalAutonomyMaintenance:
                 ),
                 prior_count=0,
                 action=(
-                    "Verified current free space and confirmed the authoritative low-disk "
-                    "alert is no longer open."
+                    "Verified sustained healthy free space from two distinct fresh audits "
+                    "and confirmed the authoritative volume alert is no longer open."
                 ),
                 changes="None",
                 state="complete",
@@ -6802,6 +7069,12 @@ class OperationalAutonomyMaintenance:
             )
             return
 
+        work = self._replace(work, last_reason=self._low_disk_clear_healthy_marker(work.last_reason))
+        if gate == "unverified":
+            self._persist_human_review_escalation(
+                work, reason="Low-disk volume, threshold, or fresh sustained recovery evidence unavailable.",
+            )
+            return
         grace_match = re.search(
             r"low_disk_grace_started_at=([^;]+)",
             str(work.last_reason or ""),
@@ -6828,27 +7101,36 @@ class OperationalAutonomyMaintenance:
             )
             return
 
-        role = endpoint.get("device_type")
-        role_text = (
-            json.dumps(role, sort_keys=True, default=str)
-            if isinstance(role, (Mapping, list))
-            else str(role or "")
-        )
-        role_material = (
-            f"{role_text} "
-            f"{endpoint.get('operating_system') or endpoint.get('operatingSystem') or ''}"
-        ).casefold()
-        protected = any(
-            token in role_material
-            for token in (
-                "server",
-                "domain controller",
-                "hyper-v",
-                "hyperv",
-                "database",
-                "backup repository",
+        _target, used_threshold = disk_trigger(work.title)
+        if drive != "C:":
+            protected, _workstation = self._low_disk_endpoint_role(endpoint)
+            note = self._low_disk_note(
+                work, size=size, free=free, free_pct=free_pct, drive=drive,
+                findings=[
+                    f"{len(current_alerts)} authoritative open disk alert(s) for {drive}; "
+                    f"ticket threshold {used_threshold:g}% used.",
+                    "No volume-specific root-cause diagnostic has been approved for this drive.",
+                ],
+                health_text="",
+                recommendation_text=(f"Technician review of {drive} is required. "
+                    "No unattended cleanup is authorized for this volume."),
+                prior_count=0,
+                action="Verified exact volume capacity and current structured alert after the cleanup grace period.",
+                changes="None", state="human_review",
             )
-        )
+            self._write_note(work, note, "Jason - Low Disk - Human Review Required")
+            self._persist_human_review_escalation(work, reason=(
+                f"Protected/server role; {drive} requires volume-specific technician review."
+                if protected else f"{drive} requires volume-specific technician review."
+            ))
+            return
+        if current_alerts and used_threshold is not None and free_pct > 100.0 - used_threshold:
+            self._persist_human_review_escalation(
+                work, reason="Low-disk monitor remains open despite healthy measured free space; no cleanup authorized.",
+            )
+            return
+
+        protected, _workstation = self._low_disk_endpoint_role(endpoint)
 
         alerts_data = self._read_data(
             "endpoint.alert.history.search", {"resource_id": work.device_uid}
@@ -6874,7 +7156,7 @@ class OperationalAutonomyMaintenance:
             )
         )
 
-        evidence = self._low_disk_collect_evidence(work)
+        evidence = self._low_disk_collect_evidence(work, drive)
         health_risk, health_text = storage_health_summary(
             evidence["physical_disks"],
             evidence["reliability"],
@@ -6969,7 +7251,7 @@ class OperationalAutonomyMaintenance:
             self._persist_human_review_escalation(work, reason=reason)
             return
 
-        if cleanup_kind and work.repair_attempts == 0:
+        if cleanup_kind and drive == "C:" and current_alerts and work.repair_attempts == 0:
             note = self._low_disk_note(
                 work,
                 size=size,
@@ -6994,7 +7276,8 @@ class OperationalAutonomyMaintenance:
                 self._replace(
                     work,
                     phase=phase,
-                    last_reason=f"Selected approved cleanup target={cleanup_kind}.",
+                    last_reason=(f"Selected approved cleanup target={cleanup_kind}; "
+                                 f"low_disk_dispatch_audit_at={self._low_disk_audit_time(endpoint).isoformat()},C:,{used_threshold}"),
                 )
             )
             return
@@ -7028,20 +7311,19 @@ class OperationalAutonomyMaintenance:
 
     def _poll_low_disk_cleanup(self, work: OperationalWork) -> None:
         if not work.job_uid or work.component_uid != LOW_DISK_SYSMON_CLEANUP_UID:
-            self._persist_human_review_escalation(
-                work,
-                reason="Low Disk cleanup job identity is incomplete or changed.",
-                clear_job=True,
-            )
-            return
+            raise OperationalAutonomyError("Low Disk cleanup job identity is incomplete or changed")
         job_data = self._read_data(
             "automation.job.read", {"resource_id": work.job_uid}
         )
         job = job_data.get("job") if isinstance(job_data.get("job"), Mapping) else job_data
+        if job.get("resource_id") != work.job_uid:
+            raise OperationalAutonomyError("Low Disk cleanup job readback identity is unverified")
         status = str(job.get("status") or "").strip().casefold()
         if status in {"active", "running", "queued", "pending", "scheduled"}:
             return
         if status not in {"completed", "complete", "success", "succeeded", "finished"}:
+            if status not in {"failed", "failure", "error", "cancelled", "canceled", "aborted"}:
+                raise OperationalAutonomyError("Low Disk cleanup job outcome remains unverified")
             self._persist_human_review_escalation(
                 work,
                 reason=(
@@ -7083,7 +7365,7 @@ class OperationalAutonomyMaintenance:
             )
         )
 
-    def _verify_low_disk_cleanup(self, work: OperationalWork) -> None:
+    def _verify_low_disk_cleanup(self, work: OperationalWork, ticket: Mapping[str, Any]) -> None:
         match = re.search(
             r"low_disk_cleanup_completed_at=([^;]+)",
             str(work.last_reason or ""),
@@ -7099,9 +7381,26 @@ class OperationalAutonomyMaintenance:
                 reason="Low Disk cleanup verification timestamp is missing.",
             )
             return
-        _disk, size, free, free_pct, drive = self._low_disk_volume_baseline(work)
-        alerts = self._low_disk_open_alerts(work)
-        if not alerts:
+        endpoint = self._read_record("endpoint.device.read", {"resource_id": work.device_uid})
+        if not self._low_disk_exact_endpoint(work, endpoint):
+            self._persist_human_review_escalation(work, reason="Low-disk verification endpoint is not available or exact.")
+            return
+        _disk, size, free, free_pct, drive = self._low_disk_consistent_audit(work, endpoint)
+        if drive != "C:":
+            self._persist_human_review_escalation(
+                work, reason="Low-disk cleanup verification volume does not match the approved C: cleanup.",
+            )
+            return
+        alerts = self._low_disk_open_alerts(work, drive)
+        trigger_at = self._low_disk_ticket_trigger_at(work, ticket)
+        gate = self._low_disk_resolution_gate(
+            work, endpoint=endpoint, drive=drive, free_pct=free_pct,
+            alerts=alerts, resume_phase="low_disk_verify",
+            not_before=max(trigger_at, completed_at) if trigger_at else None,
+        )
+        if gate == "waiting":
+            return
+        if gate == "healthy":
             note = self._low_disk_note(
                 work,
                 size=size,
@@ -7117,8 +7416,8 @@ class OperationalAutonomyMaintenance:
                 ),
                 prior_count=0,
                 action=(
-                    "Re-read free space and independently verified the current DRMM "
-                    "low-disk alert is no longer open."
+                    "Verified sustained healthy free space from two distinct post-cleanup "
+                    "audits and confirmed the authoritative volume alert is no longer open."
                 ),
                 changes="One approved narrow cleanup completed.",
                 state="complete",
@@ -7133,6 +7432,7 @@ class OperationalAutonomyMaintenance:
             )
             return
 
+        work = self._replace(work, last_reason=self._low_disk_clear_healthy_marker(work.last_reason))
         age = (datetime.now(timezone.utc) - completed_at).total_seconds()
         if age < LOW_DISK_GRACE_SECONDS:
             self.store.put(
@@ -7145,7 +7445,7 @@ class OperationalAutonomyMaintenance:
             )
             return
 
-        evidence = self._low_disk_collect_evidence(work)
+        evidence = self._low_disk_collect_evidence(work, drive)
         health_risk, health_text = storage_health_summary(
             evidence["physical_disks"],
             evidence["reliability"],
@@ -7187,8 +7487,8 @@ class OperationalAutonomyMaintenance:
         self._persist_human_review_escalation(
             work,
             reason=(
-                "Low-disk monitor remained open after the one approved cleanup and "
-                "bounded propagation window; technician review/capacity planning required."
+                "Low-disk healthy free space and cleared monitor were not jointly verified "
+                "after the one approved cleanup; technician review/capacity planning required."
             ),
         )
 
@@ -7554,17 +7854,14 @@ class OperationalAutonomyMaintenance:
 
     def _poll_backupiq_reinstall(self, work: OperationalWork) -> None:
         if not work.job_uid or not work.component_uid:
-            self._persist_human_review_escalation(
-                work,
-                reason="BackupIQ reinstall job identity is incomplete.",
-                clear_job=True,
-            )
-            return
+            raise OperationalAutonomyError("BackupIQ reinstall job identity is incomplete")
 
         job_data = self._read_data(
             "automation.job.read", {"resource_id": work.job_uid}
         )
         job = job_data.get("job") if isinstance(job_data.get("job"), Mapping) else job_data
+        if job.get("resource_id") != work.job_uid:
+            raise OperationalAutonomyError("BackupIQ reinstall job readback identity is unverified")
         status = str(job.get("status") or "").strip().casefold()
         if status in {"active", "running", "queued", "pending", "scheduled"}:
             started_at = self._backupiq_timestamp_from_reason(
@@ -7606,6 +7903,8 @@ class OperationalAutonomyMaintenance:
                 )
             return
         if status not in {"completed", "complete", "success", "succeeded", "finished"}:
+            if status not in {"failed", "failure", "error", "cancelled", "canceled", "aborted"}:
+                raise OperationalAutonomyError("BackupIQ reinstall job outcome remains unverified")
             self._write_note(
                 work,
                 (

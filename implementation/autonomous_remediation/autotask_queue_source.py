@@ -282,6 +282,17 @@ class AutotaskQueueSource:
         self._status_labels_by_id = status_labels_by_id
         self._ticket_source_ids = {source_map[label] for label in self.config.excluded_ticket_source_labels}
 
+    def resolve_status_label(self, value: Any) -> str | None:
+        """Resolve a provider-native status ID using verified active metadata."""
+        if isinstance(value, bool):
+            return None
+        try:
+            ident = self._positive_int(value, "status id")
+        except (ValueError, TypeError):
+            return None
+        self._ensure_metadata()
+        return (self._status_labels_by_id or {}).get(ident)
+
     def _is_excluded_ticket_source(self, value: Any) -> bool:
         if not self.config.excluded_ticket_source_labels:
             return False

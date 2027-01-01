@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2153,18 +2154,19 @@ def backupiq_candidate():
     )
 
 
-def test_backupiq_unassigned_company_recovers_from_exact_endpoint_and_ci(tmp_path: Path):
+@pytest.mark.parametrize("asset", ["SOS-50767", "SyntheticAsset"])
+def test_backupiq_unassigned_company_recovers_from_exact_endpoint_and_ci(tmp_path: Path, asset: str):
     class RecoveryReads(Reads):
         def execute(self, capability, arguments):
             if capability == "endpoint.device.search":
-                if str(arguments.get("hostname") or "").casefold() == "sos-50767":
+                if str(arguments.get("hostname") or "").casefold() == asset.casefold():
                     return {
                         "status": "succeeded",
                         "evidence": {
                             "resource_matches": [
                                 {
                                     "resource_id": "a241a6c6-c477-e7d3-4d1f-c878aaf92ce2",
-                                    "hostname": "SOS-50767",
+                                    "hostname": asset,
                                 }
                             ]
                         },
@@ -2182,7 +2184,7 @@ def test_backupiq_unassigned_company_recovers_from_exact_endpoint_and_ci(tmp_pat
                                     "companyID": 878,
                                     "isActive": True,
                                     "referenceNumber": "a241a6c6-c477-e7d3-4d1f-c878aaf92ce2",
-                                    "referenceTitle": "SOS-50767",
+                                    "referenceTitle": asset,
                                 }
                             ]
                         }
@@ -2198,7 +2200,7 @@ def test_backupiq_unassigned_company_recovers_from_exact_endpoint_and_ci(tmp_pat
                                 "companyID": 878,
                                 "isActive": True,
                                 "referenceNumber": "a241a6c6-c477-e7d3-4d1f-c878aaf92ce2",
-                                "referenceTitle": "SOS-50767",
+                                "referenceTitle": asset,
                             }
                         }
                     },
@@ -2209,7 +2211,7 @@ def test_backupiq_unassigned_company_recovers_from_exact_endpoint_and_ci(tmp_pat
                     "evidence": {
                         "record": {
                             "resource_id": "a241a6c6-c477-e7d3-4d1f-c878aaf92ce2",
-                            "hostname": "SOS-50767",
+                            "hostname": asset,
                             "online": False,
                         }
                     },
@@ -2226,7 +2228,7 @@ def test_backupiq_unassigned_company_recovers_from_exact_endpoint_and_ci(tmp_pat
             "id": 141679,
             "ticketNumber": "T20260929.0041",
             "title": "BackupIQ: Backup for asset is not available for Star of the Sea Catholic Church",
-            "description": "Asset: SOS-50767; backup is not available.",
+            "description": f"Asset: {asset}; backup is not available.",
             "companyID": 0,
             "configurationItemID": None,
             "createDate": "2026-09-30T00:52:00Z",
@@ -2250,7 +2252,7 @@ def test_backupiq_unassigned_company_recovers_from_exact_endpoint_and_ci(tmp_pat
     assert work.company_id == 878
     assert work.configuration_item_id == 433
     assert work.device_uid == "a241a6c6-c477-e7d3-4d1f-c878aaf92ce2"
-    assert work.hostname == "SOS-50767"
+    assert work.hostname == asset
     update_payloads = [
         args["payload"]
         for _, capability, args in actions.calls
@@ -2406,6 +2408,38 @@ def test_backupiq_unassigned_company_does_not_guess_ambiguous_endpoint(tmp_path:
         pass
     else:
         raise AssertionError("ambiguous endpoint correlation must fail closed")
+    store.close()
+
+
+@pytest.mark.parametrize("description", ["Asset: One\nAsset: Two", "Asset: multiple words", "Asset: 10.0.0.1", "Asset: "])
+def test_backupiq_asset_field_fails_closed_on_ambiguity(description):
+    with pytest.raises(OperationalAutonomyError):
+        OperationalAutonomyMaintenance._backupiq_asset_hint(description)
+
+
+def test_backupiq_worker_read_error_retains_safe_reason_without_payload(tmp_path):
+    class DeniedReads(Reads):
+        def execute(self, capability, arguments):
+            if capability == "backup.endpoint.asset.search":
+                return {"status": "failed", "error_code": "NO_MATCHING_AUTHORITY_GRANT", "payload": "synthetic-private-value"}
+            return super().execute(capability, arguments)
+    worker, store, _ = _backupiq_worker(tmp_path, DeniedReads())
+    result = worker._deb_asset_selection(company_id=333, hostname="SyntheticAsset")
+    assert result.state.value == "unavailable"
+    assert "NO_MATCHING_AUTHORITY_GRANT" in result.reason
+    assert "synthetic-private-value" not in result.reason
+    assert result.asset is None
+    store.close()
+
+
+@pytest.mark.parametrize("description", ["Asset: DifferentSyntheticAsset", "Asset: One\nAsset: Two"])
+def test_backupiq_existing_ci_cannot_override_explicit_asset_conflict(tmp_path, description):
+    candidate_value = replace(backupiq_candidate(), context={**backupiq_candidate().context, "description": description})
+    reads = BackupIQScenarioReads(drmm_online=False, provider_status="offline", last_success=None)
+    worker, store, actions = _backupiq_worker(tmp_path, reads, candidate_value=candidate_value)
+    with pytest.raises(OperationalAutonomyError):
+        worker._admit(candidate_value, BACKUPIQ_SCOPE)
+    assert not actions.calls
     store.close()
 
 
@@ -3078,9 +3112,10 @@ def low_disk_candidate():
         context={
             "id": 141101,
             "ticketNumber": "T20260924.0078",
-            "title": "Low Disk Space - GAI-LT2830",
+            "title": "C: Drive has 240 GB used out of 250 GB (96% Used) (has passed 90.0 % Used for 5 mins) for GAI-LT2830",
             "companyID": 597,
             "configurationItemID": 280,
+            "createDate": "2026-01-01T00:00:00Z",
         },
     )
 
@@ -3124,8 +3159,14 @@ class LowDiskReads(Reads):
         sysmon_bytes=0,
         software_bytes=0,
         protected=False,
+        free_gib=10,
     ):
         super().__init__()
+        self.free_gib = free_gib
+        self.audit_at = datetime.now(timezone.utc)
+        self.alert_data_override = None
+        self.alert_disk = "C:"
+        self.alert_source_uid = "disk-device-1"
         self.alert_open = alert_open
         self.storage_warning = storage_warning
         self.sysmon_bytes = sysmon_bytes
@@ -3157,6 +3198,7 @@ class LowDiskReads(Reads):
                         "resource_id": "disk-device-1",
                         "hostname": "GAI-LT2830",
                         "online": True,
+                        "last_audit": int((self.audit_at or datetime.now(timezone.utc)).timestamp() * 1000),
                         "reboot_required": False,
                         "device_type": {"category": category, "type": "Notebook"},
                         "operating_system": (
@@ -3176,7 +3218,7 @@ class LowDiskReads(Reads):
                             {
                                 "description": "Local Fixed Disk",
                                 "diskIdentifier": "C:",
-                                "freespace": 10 * 1024**3,
+                                "freespace": self.free_gib * 1024**3,
                                 "size": 250 * 1024**3,
                             }
                         ]
@@ -3186,10 +3228,13 @@ class LowDiskReads(Reads):
         if capability == "endpoint.alert.search":
             items = []
             if self.alert_open:
-                items = [{"description": "Low Disk Space - C:", "status": "open"}]
+                items = [{"alertUid": "disk-alert-1", "resolved": False,
+                          "alertContext": {"@class": "perf_disk_usage_ctx", "diskName": self.alert_disk},
+                          "alertSourceInfo": {"deviceUid": self.alert_source_uid}}]
+            data = {"items": items, "pageDetails": {"count": len(items), "totalCount": len(items), "nextPageUrl": None}}
             return {
                 "status": "succeeded",
-                "evidence": {"data": {"items": items}},
+                "evidence": {"data": data if self.alert_data_override is None else self.alert_data_override},
             }
         if capability == "endpoint.alert.history.search":
             alerts = []
@@ -3334,10 +3379,21 @@ def test_low_disk_waits_for_existing_autotask_cleanup(tmp_path: Path):
     store.close()
 
 
+def _expire_low_disk_healthy_dwell(store):
+    current = store.get(141101)
+    started = datetime.now(timezone.utc) - timedelta(minutes=16)
+    reason = re.sub(r"low_disk_healthy_audit_at=[^;,]+", f"low_disk_healthy_audit_at={started.isoformat()}", current.last_reason)
+    assert reason != current.last_reason
+    store.put(replace(current, last_reason=reason))
+
+
 def test_low_disk_recovered_after_autotask_cleanup_completes(tmp_path: Path):
-    reads = LowDiskReads(alert_open=False)
+    reads = LowDiskReads(alert_open=False, free_gib=35)
     worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
 
+    worker.tick()
+    assert store.get(141101).phase == "waiting_recheck:low_disk_investigate"
+    _expire_low_disk_healthy_dwell(store)
     worker.tick()
 
     final = store.get(141101)
@@ -3350,6 +3406,274 @@ def test_low_disk_recovered_after_autotask_cleanup_completes(tmp_path: Path):
     ]
     assert len(note_calls) == 1
     assert "existing Autotask-triggered cleanup" in note_calls[0]["description"]
+    store.close()
+
+
+def test_low_disk_structured_open_alert_without_text_never_completes(tmp_path: Path):
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, LowDiskReads(free_gib=35))
+    worker.tick()
+    assert store.get(141101).phase == "waiting_recheck:low_disk_investigate"
+    assert "low_disk_healthy_audit_at" not in store.get(141101).last_reason
+    store.close()
+
+
+def test_low_disk_clear_alert_with_unhealthy_capacity_does_not_complete(tmp_path: Path):
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, LowDiskReads(alert_open=False))
+    worker.tick()
+    assert store.get(141101).phase == "waiting_recheck:low_disk_investigate"
+    assert "low_disk_healthy_audit_at" not in store.get(141101).last_reason
+    store.close()
+
+
+def test_low_disk_threshold_jitter_resets_sustained_proof(tmp_path: Path):
+    reads = LowDiskReads(alert_open=False, free_gib=35)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    assert "low_disk_healthy_audit_at" in store.get(141101).last_reason
+    reads.free_gib = 25  # Exactly 10% free is not healthy above the configured limit.
+    worker.tick()
+    assert store.get(141101).phase == "waiting_recheck:low_disk_investigate"
+    assert "low_disk_healthy_audit_at" not in store.get(141101).last_reason
+    reads.free_gib = 35
+    worker.tick()
+    assert store.get(141101).phase == "waiting_recheck:low_disk_investigate"
+    assert "low_disk_healthy_audit_at" in store.get(141101).last_reason
+    store.close()
+
+
+def test_low_disk_incomplete_alert_page_fails_closed(tmp_path: Path):
+    reads = LowDiskReads(alert_open=False, free_gib=35)
+    reads.alert_data_override = {"items": [], "pageDetails": {"count": 0, "totalCount": 1, "nextPageUrl": "next"}}
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    assert store.get(141101).phase == "blocked"
+    assert "incomplete" in store.get(141101).last_reason
+    store.close()
+
+
+def test_low_disk_wrong_alert_device_fails_closed(tmp_path: Path):
+    reads = LowDiskReads(free_gib=35)
+    reads.alert_source_uid = "different-device"
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    assert store.get(141101).phase == "blocked"
+    assert "identity" in store.get(141101).last_reason
+    store.close()
+
+
+def test_low_disk_stale_audit_never_completes(tmp_path: Path):
+    reads = LowDiskReads(alert_open=False, free_gib=35)
+    reads.audit_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    assert store.get(141101).phase == "escalated"
+    assert "unavailable" in store.get(141101).last_reason
+    store.close()
+
+
+@pytest.mark.parametrize("invalid", [
+    {"items": [], "bounded": True, "pageDetails": {"totalCount": 0, "count": 0}},
+    {"items": [], "bounded": False, "pageDetails": None},
+    {"items": [], "bounded": False, "item_count_returned": 1},
+    {"items": [{"alertUid": "one", "resolved": False, "alertContext": {"@class": ""}, "alertSourceInfo": {"deviceUid": "disk-device-1"}}], "bounded": False},
+])
+def test_low_disk_invalid_collection_never_treated_as_clear(tmp_path, invalid):
+    reads = LowDiskReads(alert_open=False, free_gib=35)
+    reads.alert_data_override = invalid
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    assert store.get(141101).phase == "blocked"
+    store.close()
+
+
+def test_low_disk_contradictory_monitor_never_dispatches_cleanup(tmp_path):
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, LowDiskReads(free_gib=35, sysmon_bytes=12 * 1024**3))
+    worker.tick()
+    _expire_low_disk_grace(store)
+    worker.tick()
+    assert store.get(141101).phase == "escalated"
+    assert not [call for call in actions.calls if call[1] == "automation.component.execute"]
+    store.close()
+
+
+def test_low_disk_changed_audit_timestamp_blocks_completion(tmp_path):
+    class MovingAudit(LowDiskReads):
+        def execute(self, capability, arguments):
+            result = super().execute(capability, arguments)
+            if capability == "endpoint.audit.read":
+                self.audit_at += timedelta(seconds=1)
+            return result
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, MovingAudit(alert_open=False, free_gib=35))
+    worker.tick()
+    assert store.get(141101).phase == "blocked"
+    assert "timestamp changed" in store.get(141101).last_reason
+    store.close()
+
+
+def test_low_disk_duplicate_alert_uid_rejects_incomplete_evidence(tmp_path):
+    reads = LowDiskReads(alert_open=False, free_gib=35)
+    record = {"alertUid": "one", "resolved": False, "alertContext": {"@class": "perf_disk_usage_ctx", "diskName": "E:"}, "alertSourceInfo": {"deviceUid": "disk-device-1"}}
+    reads.alert_data_override = {"items": [record, record], "pageDetails": {"totalCount": 2, "count": 2}}
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    assert store.get(141101).phase == "blocked"
+    assert "duplicate" in store.get(141101).last_reason
+    store.close()
+
+
+def test_low_disk_repeat_links_exact_unresolved_primary_without_cleanup(tmp_path):
+    class PrimaryReads(LowDiskReads):
+        def execute(self, capability, arguments):
+            if capability == "service.ticket.read" and arguments.get("ticket_id") == 141100:
+                return {"status": "succeeded", "evidence": {"data": {"items": [{"id": 141100, "companyID": 597, "configurationItemID": 280, "title": low_disk_candidate().context["title"], "status": "Human Review"}]}}}
+            return super().execute(capability, arguments)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, PrimaryReads(sysmon_bytes=12 * 1024**3))
+    store.put(OperationalWork(ticket_id=141100, ticket_number="T20260101.0001", title=low_disk_candidate().context["title"], playbook_id="low_disk_space", source_queue="Monitoring Alert", company_id=597, configuration_item_id=280, device_uid="disk-device-1", hostname="GAI-LT2830", phase="escalated"))
+    worker.tick()
+    current = store.get(141101)
+    assert current.phase == "escalated" and "low_disk_repeat_of=141100" in current.last_reason
+    assert not [args for _, cap, args in actions.calls if cap == "automation.component.execute" or (cap == "service.ticket.update" and args["payload"].get("status") == "Complete")]
+    note_calls = [args for _, cap, args in actions.calls if cap == "service.ticket.note.create"]
+    assert len(note_calls) == 1 and "T20260101.0001" in note_calls[0]["payload"]["description"]
+    store.close()
+
+
+def test_low_disk_old_healthy_marker_cannot_prove_sustained_recovery(tmp_path):
+    reads = LowDiskReads(alert_open=False, free_gib=35)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    current = store.get(141101)
+    old = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    reason = re.sub(r"low_disk_healthy_audit_at=[^;,]+", f"low_disk_healthy_audit_at={old}", current.last_reason)
+    store.put(replace(current, last_reason=reason))
+    reads.audit_at = datetime.now(timezone.utc)
+    worker.tick()
+    assert store.get(141101).phase == "escalated"
+    store.close()
+
+
+def test_low_disk_repeat_higher_id_primary_with_existing_repair(tmp_path):
+    class PriorReads(LowDiskReads):
+        def execute(self, capability, arguments):
+            if capability == "service.ticket.read" and arguments.get("ticket_id") == 141102:
+                return {"status": "succeeded", "evidence": {"data": {"items": [{"id": 141102, "companyID": 597, "configurationItemID": 280, "title": low_disk_candidate().context["title"], "status": "In Progress"}]}}}
+            return super().execute(capability, arguments)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, PriorReads())
+    store.put(OperationalWork(ticket_id=141102, ticket_number="T20260101.0002", title=low_disk_candidate().context["title"], playbook_id="low_disk_space", source_queue="Monitoring Alert", company_id=597, configuration_item_id=280, device_uid="disk-device-1", hostname="GAI-LT2830", phase="waiting_recheck:low_disk_verify", repair_attempts=1))
+    worker.tick()
+    assert store.get(141101).phase == "escalated"
+    assert "low_disk_repeat_of=141102" in store.get(141101).last_reason
+    store.close()
+
+
+
+def test_low_disk_psa_closed_primary_with_retained_job_never_recleans(tmp_path):
+    class ClosedPriorReads(LowDiskReads):
+        def execute(self, capability, arguments):
+            if capability == "service.ticket.read" and arguments.get("ticket_id") == 141100:
+                return {"status": "succeeded", "evidence": {"data": {"items": [{
+                    "id": 141100, "companyID": 597, "configurationItemID": 280,
+                    "title": low_disk_candidate().context["title"], "status": "Complete",
+                }]}}}
+            return super().execute(capability, arguments)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, ClosedPriorReads(sysmon_bytes=12 * 1024**3))
+    primary = OperationalWork(ticket_id=141100, ticket_number="T20260101.0001",
+        title=low_disk_candidate().context["title"], playbook_id="low_disk_space",
+        source_queue="Monitoring Alert", company_id=597, configuration_item_id=280,
+        device_uid="disk-device-1", hostname="GAI-LT2830", phase="blocked",
+        repair_attempts=1, job_uid="retained-cleanup", component_uid="retained-component")
+    store.put(primary)
+    worker.tick()
+    assert store.get(141101).phase == "blocked"
+    assert "unresolved retained provider job" in store.get(141101).last_reason
+    assert store.get(141100).job_uid == "retained-cleanup"
+    assert not [call for call in actions.calls if call[1] == "automation.component.execute"]
+    store.close()
+
+
+@pytest.mark.parametrize("failure", ["legacy_selection", "stale_audit", "server", "recovered", "closed_alert", "missing_target", "malformed_dependency"])
+def test_low_disk_cleanup_dispatch_rechecks_exact_scope_and_current_evidence(tmp_path, failure):
+    reads = LowDiskReads(sysmon_bytes=12 * 1024**3)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.tick()
+    _expire_low_disk_grace(store)
+    worker.tick()
+    current = store.get(141101)
+    assert current.phase == "low_disk_sysmon_cleanup_dispatch"
+    if failure == "legacy_selection":
+        store.put(replace(current, last_reason="Selected approved cleanup target=sysmon."))
+    elif failure == "stale_audit":
+        reads.audit_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    elif failure == "server":
+        reads.protected = True
+    elif failure == "recovered":
+        reads.free_gib = 35
+    elif failure == "closed_alert":
+        reads.alert_open = False
+    elif failure == "missing_target":
+        reads.sysmon_bytes = 0
+    elif failure == "malformed_dependency":
+        original = reads.execute
+        def malformed(capability, arguments):
+            if capability == "endpoint.powershell.read" and "Win32_Service" in arguments["command"]:
+                return {"status": "succeeded", "evidence": {"data": {"stdout": "not JSON"}}}
+            return original(capability, arguments)
+        reads.execute = malformed
+    worker.tick()
+    assert store.get(141101).phase in {"blocked", "escalated"}
+    assert "Low-disk cleanup" in store.get(141101).last_reason
+    assert store.get(141101).repair_attempts == 0
+    assert not [call for call in actions.calls if call[1] == "automation.component.execute"]
+    store.close()
+
+
+@pytest.mark.parametrize("failure", ["stale_or_unknown", "wrong_id", "missing_id"])
+def test_low_disk_unknown_cleanup_job_never_drops_retained_identity(tmp_path, failure):
+    class UnknownJobReads(LowDiskReads):
+        def execute(self, capability, arguments):
+            if capability == "automation.job.read":
+                job = {"status": "stale_or_unknown" if failure == "stale_or_unknown" else "completed",
+                       "resource_id": "different-job" if failure == "wrong_id" else arguments["resource_id"]}
+                if failure == "missing_id": job.pop("resource_id")
+                return {"status": "succeeded", "evidence": {"data": {"job": job}}}
+            return super().execute(capability, arguments)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, UnknownJobReads(sysmon_bytes=12 * 1024**3))
+    worker.tick()
+    _expire_low_disk_grace(store)
+    worker.tick()
+    worker.tick()
+    before = store.get(141101)
+    assert before.phase == "low_disk_cleanup_wait" and before.job_uid
+    worker.tick()
+    after = store.get(141101)
+    assert after.phase == "blocked" and after.job_uid == before.job_uid
+    assert after.component_uid == before.component_uid and after.repair_attempts == 1
+    assert len([call for call in actions.calls if call[1] == "automation.component.execute"]) == 1
+    store.close()
+
+def test_low_disk_unknown_prior_status_fails_closed(tmp_path):
+    class UnknownPriorReads(LowDiskReads):
+        def execute(self, capability, arguments):
+            if capability == "service.ticket.read" and arguments.get("ticket_id") == 141100:
+                return {"status": "succeeded", "evidence": {"data": {"items": [{"id": 141100, "companyID": 597, "configurationItemID": 280, "title": low_disk_candidate().context["title"], "status": "unknown-value"}]}}}
+            return super().execute(capability, arguments)
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, UnknownPriorReads())
+    store.put(OperationalWork(ticket_id=141100, ticket_number="T20260101.0001", title=low_disk_candidate().context["title"], playbook_id="low_disk_space", source_queue="Monitoring Alert", company_id=597, configuration_item_id=280, device_uid="disk-device-1", hostname="GAI-LT2830", phase="escalated"))
+    worker.tick()
+    assert store.get(141101).phase == "blocked"
+    assert "open status is unverified" in store.get(141101).last_reason
+    assert not [call for call in actions.calls if call[1] == "automation.component.execute"]
+    store.close()
+
+
+def test_low_disk_prior_different_volume_or_client_never_links(tmp_path):
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, LowDiskReads())
+    primary = OperationalWork(ticket_id=141098, ticket_number="T20260101.0001", title=low_disk_candidate().context["title"], playbook_id="low_disk_space", source_queue="Monitoring Alert", company_id=888, configuration_item_id=280, device_uid="disk-device-1", hostname="GAI-LT2830", phase="escalated")
+    store.put(primary)
+    store.put(replace(primary, ticket_id=141099, company_id=597, title=primary.title.replace("C:", "E:", 1)))
+    worker.tick()
+    assert store.get(141101).phase == "waiting_recheck:low_disk_investigate"
+    assert "low_disk_repeat_of" not in store.get(141101).last_reason
     store.close()
 
 
@@ -3495,6 +3819,15 @@ def test_low_disk_runs_one_narrow_cleanup_then_verifies_monitor(tmp_path: Path):
     assert store.get(141101).phase == "waiting_recheck:low_disk_verify"
 
     reads.alert_open = False
+    reads.free_gib = 35
+    current = store.get(141101)
+    completed = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+    reason = re.sub(r"low_disk_cleanup_completed_at=[^;]+", f"low_disk_cleanup_completed_at={completed}", current.last_reason)
+    store.put(replace(current, last_reason=reason))
+    reads.audit_at = datetime.now(timezone.utc)
+    worker.tick()
+    assert store.get(141101).phase == "waiting_recheck:low_disk_verify"
+    _expire_low_disk_healthy_dwell(store)
     worker.tick()
 
     final = store.get(141101)
@@ -6773,12 +7106,41 @@ def test_backupiq_stuck_active_install_job_escalates_without_redispatch(tmp_path
     store.close()
 
 
+
+@pytest.mark.parametrize("failure", ["stale_or_unknown", "wrong_id", "missing_id"])
+def test_backupiq_unknown_reinstall_job_never_dispatches_or_drops_identity(tmp_path, failure):
+    class UnknownJobReads(Reads):
+        def execute(self, capability, arguments):
+            if capability == "automation.job.read":
+                job = {"status": "stale_or_unknown" if failure == "stale_or_unknown" else "completed",
+                       "resource_id": "different-job" if failure == "wrong_id" else arguments["resource_id"]}
+                if failure == "missing_id": job.pop("resource_id")
+                return {"status": "succeeded", "evidence": {"data": {"job": job}}}
+            return super().execute(capability, arguments)
+    actions = Actions()
+    store = SQLiteOperationalWorkStore(tmp_path / "unknown-job.sqlite3")
+    worker = OperationalAutonomyMaintenance(queue_source=QueueSource(backupiq_candidate()),
+        reads=UnknownJobReads(), actions=actions, store=store,
+        promotion_store=PromotionStore(promoted=("backupiq_endpoint_backup",)), interval_seconds=60)
+    work = OperationalWork(ticket_id=141185,ticket_number="T20260925.0003",
+        title=backupiq_candidate().context["title"], playbook_id="backupiq_endpoint_backup", source_queue="Jason",
+        company_id=333, configuration_item_id=1259, device_uid="backup-device-1", hostname="APD-50399",
+        phase="backupiq_reinstall_wait", job_uid="original-job-1", component_uid="original-component-1",
+        repair_attempts=1, last_reason="Persisted original provider job")
+    store.put(work)
+    worker.tick()
+    after = store.get(work.ticket_id)
+    assert after.phase == "blocked" and after.job_uid == work.job_uid
+    assert after.component_uid == work.component_uid and after.repair_attempts == 1
+    assert not any(call[1] == "automation.component.execute" for call in actions.calls)
+    store.close()
+
 def test_backupiq_recent_active_install_job_keeps_polling_without_mutation(tmp_path, monkeypatch):
     from datetime import timedelta
     class JobReads:
         def execute(self, capability, arguments):
             assert capability=="automation.job.read"
-            return {"status":"succeeded","evidence":{"data":{"job":{"status":"running"}}}}
+            return {"status":"succeeded","evidence":{"data":{"job":{"status":"running","resource_id":arguments["resource_id"]}}}}
     actions=Actions()
     store=SQLiteOperationalWorkStore(tmp_path / "recent-job.sqlite3")
     worker=OperationalAutonomyMaintenance(
@@ -6810,7 +7172,7 @@ def test_backupiq_nonterminal_job_without_dispatch_timestamp_avoids_infinite_wai
     class JobReads:
         def execute(self, capability, arguments):
             assert capability=="automation.job.read"
-            return {"status":"succeeded","evidence":{"data":{"job":{"status":"queued"}}}}
+            return {"status":"succeeded","evidence":{"data":{"job":{"status":"queued","resource_id":arguments["resource_id"]}}}}
     actions=Actions()
     store=SQLiteOperationalWorkStore(tmp_path / "missing-baseline.sqlite3")
     worker=OperationalAutonomyMaintenance(
@@ -7576,4 +7938,85 @@ def test_mismatched_deferred_work_never_writes_other_ticket(tmp_path, status):
     assert worker._record_admission_failure_isolated(item,EDR_SCOPE,error) is False
     assert store.get(140933) is None and store.get(140999)==other
     assert actions.calls==[]
+    store.close()
+
+
+def test_low_disk_non_c_volume_review_uses_only_exact_audit_and_open_alert(tmp_path):
+    original = low_disk_candidate()
+    title = original.context["title"].replace("C: Drive", "E: Drive")
+    selected = replace(original, context={**original.context, "title": title})
+
+    class NonCReads(LowDiskReads):
+        def __init__(self):
+            super().__init__(protected=True, free_gib=125)
+            self.probes = []
+            self.alert_data_override = {
+                "items": [{"alertUid": "synthetic-e-open", "resolved": False,
+                    "alertContext": {"@class": "perf_disk_usage_ctx", "diskName": "E:",
+                                     "thresholdType": "PERCENT", "threshold": 90},
+                    "alertSourceInfo": {"deviceUid": "disk-device-1"}}],
+                "pageDetails": {"count": 1, "totalCount": 1, "nextPageUrl": None},
+            }
+
+        def execute(self, capability, arguments):
+            if capability == "service.ticket.read" and arguments.get("ticket_id") == 141100:
+                return {"status": "succeeded", "evidence": {"data": {"items": [{
+                    "id": 141100, "companyID": 597, "configurationItemID": 280,
+                    "title": title, "status": "Complete",
+                }]}}}
+            if capability == "endpoint.powershell.read":
+                self.probes.append(arguments["command"])
+                raise TimeoutError("synthetic C-only diagnostic timeout")
+            result = super().execute(capability, arguments)
+            if capability == "endpoint.audit.read":
+                result["evidence"]["audit"]["logicalDisks"].append({
+                    "description": "Local Fixed Disk", "diskIdentifier": "E:",
+                    "freespace": 67 * 1024**3, "size": 1000 * 1024**3,
+                })
+            return result
+
+    reads = NonCReads()
+    worker, store, actions = _promoted_low_disk_worker(tmp_path, reads)
+    worker.queue_source = QueueSource(selected)
+    store.put(OperationalWork(ticket_id=141100, ticket_number="T20260101.0001", title=title,
+        playbook_id="low_disk_space", source_queue="Monitoring Alert", company_id=597,
+        configuration_item_id=280, device_uid="disk-device-1", hostname="GAI-LT2830", phase="blocked"))
+    worker.tick()
+    first = store.get(141101)
+    assert first.phase == "waiting_recheck:low_disk_investigate"
+    assert "low_disk_healthy_audit_at" not in first.last_reason and "low_disk_repeat_of" not in first.last_reason
+    _expire_low_disk_grace(store)
+    worker.tick()
+    final = store.get(141101)
+    assert final.phase == "escalated" and "E: requires volume-specific technician review" in final.last_reason
+    assert "low_disk_repeat_of" not in final.last_reason and store.get(141100).phase == "blocked"
+    assert reads.probes == []  # C diagnostics would time out; never run them for E.
+    assert not any(cap == "automation.component.execute" for _,cap,_ in actions.calls)
+    notes = [args["payload"]["description"] for _,cap,args in actions.calls if cap == "service.ticket.note.create"]
+    assert any("E: has 67.0 GB free of 1000.0 GB (6.7% free)" in body and
+               "1 authoritative open disk alert(s) for E:" in body and
+               "No volume-specific root-cause diagnostic" in body for body in notes)
+    assert all("C:\\" not in body and "synthetic C-only diagnostic timeout" not in body for body in notes)
+    updates = [args["payload"] for _,cap,args in actions.calls if cap == "service.ticket.update"]
+    assert {"id": 141101, "queueID": "Help Desk I", "status": "Human Review"} in updates
+    assert not any(row.get("status") == "Complete" for row in updates)
+    assert not any(row.get("id") == 141100 for row in updates)
+
+    # A separate ticket with a delivery error is not linked to the disk
+    # incident, and a retryable provider failure is not a completion.
+    unrelated = candidate()
+    blocked = OperationalWork(ticket_id=int(unrelated.resource_id),
+        ticket_number=unrelated.context["ticketNumber"], title=unrelated.context["title"],
+        playbook_id="datto_edr_av", source_queue="Monitoring Alert", company_id=507,
+        configuration_item_id=1583, device_uid="other-synthetic-device", hostname="PC-1",
+        phase="blocked", last_reason="PROVIDER_HTTP_STATUS_503")
+    store.put(blocked)
+    worker._synchronize_blocked_ticket_lifecycle(blocked, unrelated)
+    assert store.get(blocked.ticket_id).phase == "blocked"
+    assert store.get(blocked.ticket_id).last_reason == "PROVIDER_HTTP_STATUS_503"
+    assert store.get(141101).phase == "escalated"
+    assert any(args["payload"] == {"id": blocked.ticket_id,"status":"On Hold"}
+        for _,cap,args in actions.calls if cap=="service.ticket.update")
+    assert not any(args["payload"].get("status")=="Complete"
+        for _,cap,args in actions.calls if cap=="service.ticket.update")
     store.close()
