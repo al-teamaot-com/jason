@@ -227,3 +227,145 @@ def test_executor_denies_symlink_alias_to_isolated_root(monkeypatch,tmp_path):
     monkeypatch.setattr(launch,"RUNTIME_ROOT",isolated)
     with pytest.raises(PermissionError,match="HOST_READ_ONLY"):
         _unit_host("/etc/jason-owner-release /run/docker.sock "+str(alias))._unit()
+
+
+@pytest.mark.parametrize("fault,phase,code", [
+    ("binding","container_binding","EXACT_CONTAINER_PUBLISHED_BINDING"),
+    ("network","container_binding","EXACT_CONTAINER_NETWORK"),
+    ("foreign_socket","relay_socket","FOREIGN_BAO_RELAY_SOCKET"),
+    ("peer","relay_exchange","BAO_RELAY_PEER_PIDFD"),
+    ("role","relay_exchange","BAO_RELAY_APPROLE_PROJECTION_CHANGED"),
+    ("private_error","relay_exchange","PERMISSION_DENIED"),
+])
+def test_immediate_native_failure_diagnostic_before_forced_cleanup(monkeypatch, tmp_path, fault, phase, code):
+    from datetime import datetime, timezone, timedelta
+    from types import SimpleNamespace as NS
+    from threading import Event
+    from pathlib import Path
+    import stat
+    import time
+    now=datetime.now(timezone.utc)
+    plan=NS(digest="a"*64,manifest={"openbao_transport":launch.BAO_RELAY_PROFILE,
+        "expires_at":(now+timedelta(seconds=60)).isoformat(),"runtime_max_seconds":60})
+    host=object.__new__(launch.RootPartnerHost)
+    host.verify_intent=lambda *_:None
+    host.observe_route=lambda *_:pytest.fail("route probe before relay completion")
+    host._ids=lambda _: []
+    path=tmp_path/"socket"
+    path.write_bytes(b"synthetic")
+    monkeypatch.setattr(launch,"BAO_RELAY_SOCKET",path)
+    real_lstat=Path.lstat
+    monkeypatch.setattr(Path,"lstat",lambda q:NS(st_mode=(stat.S_IFREG if fault=="foreign_socket" else stat.S_IFSOCK)|0o600,
+        st_uid=1000,st_gid=1000) if q==path else real_lstat(q))
+    def relay(*_):
+        if fault=="private_error":
+            raise PermissionError("private bearer secret synthetic-do-not-record")
+        launch.need(False,"BAO_RELAY_APPROLE_PROJECTION_CHANGED" if fault=="role" else "BAO_RELAY_PEER_PIDFD")
+    monkeypatch.setattr(launch,"_run_claim_bao_relay",relay)
+    stopped=Event()
+    calls=[]
+    class Process:
+        def run(self,_):
+            assert stopped.wait(5)
+            # This 137 is explicitly caused by our forced cleanup, not a
+            # known natural application exit at the first failed gate.
+            return {"process_exit_code":137,"host_expiry":False}
+        def _ids(self):return ["b"*64]
+        def _owned_id(self,*_,**__):
+            if fault=="binding":launch.need(False,"EXACT_CONTAINER_PUBLISHED_BINDING")
+            if fault=="network":launch.need(False,"EXACT_CONTAINER_NETWORK")
+            return "b"*64
+        def cleanup(self):
+            assert host._launch_failure["phase"]==phase and host._launch_failure["code"]==code
+            calls.append("cleanup");stopped.set();return True
+    with pytest.raises(PermissionError):
+        host.run_lease(plan,{"synthetic":"claim"},Process(),now)
+    assert calls==["cleanup"]
+    failure=host._launch_failure
+    assert failure["phase"]==phase and failure["code"]==code
+    assert type(failure["elapsed_ms"]) is int and 0<=failure["elapsed_ms"]<5000
+    assert failure["process_exit_code"] is None and failure["host_expiry"] is None
+    assert "synthetic-do-not-record" not in json.dumps(failure)
+    records={}
+    host._record=lambda p,k,v: records.setdefault(k,v)
+    ref={"synthetic":"claim"}
+    host.retain_terminal(plan,ref,None)
+    assert records["result"]=={"scope_sha256":plan.digest,"reference":ref,
+        "status":"launch_rollback_verified","observed_id":None}
+    assert records["diagnostic"]=={"scope_sha256":plan.digest,"reference":ref,
+        "status":"launch_failure_diagnostic","terminal_verified":True,"cleanup_error_code":None,**failure}
+
+
+@pytest.mark.parametrize("code,expired,transport,wanted",[
+    (1,False,True,"PROCESS_EXIT_NOT_VERIFIED"),
+    (124,False,True,"RELAY_NOT_COMPLETED"),
+    (0,False,False,"ROUTE_NOT_VERIFIED"),
+    (None,True,False,"ROUTE_NOT_VERIFIED"),
+])
+def test_early_foreground_exit_diagnostic(monkeypatch,code,expired,transport,wanted):
+    from datetime import datetime, timezone, timedelta
+    from types import SimpleNamespace as NS
+    now=datetime.now(timezone.utc)
+    manifest={"expires_at":(now+timedelta(seconds=60)).isoformat(),"runtime_max_seconds":60}
+    if transport:manifest["openbao_transport"]=launch.BAO_RELAY_PROFILE
+    plan=NS(digest="a"*64,manifest=manifest)
+    host=object.__new__(launch.RootPartnerHost);host.verify_intent=lambda *_:None
+    host.observe_route=lambda *_:pytest.fail("no container")
+    class Process:
+        def run(self,_):return {"process_exit_code":code,"host_expiry":expired}
+        def _ids(self):return []
+        def cleanup(self):pytest.fail("run_lease should not itself clean a natural exit")
+    result=host.run_lease(plan,{},Process(),now)
+    assert not result["route_verified"] and result["process_exit_code"]==code
+    assert host._launch_failure["code"]==wanted and host._launch_failure["phase"]=="foreground_result"
+    assert host._launch_failure["process_exit_code"]==code and host._launch_failure["host_expiry"] is expired
+
+
+def test_diagnostic_write_cannot_block_verified_rollback_or_change_existing_result(tmp_path):
+    from types import SimpleNamespace as NS
+    host=object.__new__(launch.RootPartnerHost);host.verify_intent=lambda *_:None;host._ids=lambda _: []
+    host.p=NS(LEDGER=tmp_path)
+    p=NS(digest="a"*64);ref={"synthetic":"claim"};records={}
+    def record(plan,part,row):
+        if part=="diagnostic":raise PermissionError("simulated disk read denial")
+        records[part]=row
+    host._record=record
+    host.retain_terminal(p,ref,None)
+    assert records=={"result":{"scope_sha256":p.digest,"reference":ref,
+        "status":"launch_rollback_verified","observed_id":None}}
+    raw=launch.canonical(records["result"])
+    host.install=NS(read=lambda *_args,**_kw:raw)
+    assert host.terminal(p,ref)==(records["result"],launch.digest(raw))
+    assert host._path(p,"diagnostic")==tmp_path/(p.digest+".partner-diagnostic.json")
+    with pytest.raises(PermissionError):host._path(p,"../other")
+
+
+def test_historical_recovery_fallback_never_invents_failure_or_process_exit():
+    from types import SimpleNamespace as NS
+    host=object.__new__(launch.RootPartnerHost);host.verify_intent=lambda *_:None;host._ids=lambda _: []
+    records={};host._record=lambda p,k,v:records.setdefault(k,v)
+    p=NS(digest="b"*64);ref={"synthetic":"historical"}
+    host.retain_terminal(p,ref,None)
+    assert records["diagnostic"]==dict(scope_sha256=p.digest,reference=ref,status="launch_failure_diagnostic",
+        terminal_verified=True,cleanup_error_code=None,phase="recovery",code="RETAINED_FAILURE_UNKNOWN",elapsed_ms=None,process_exit_code=None,host_expiry=None)
+
+
+def test_successful_terminal_does_not_add_advisory_failure_or_change_bytes():
+    from types import SimpleNamespace as NS
+    host=object.__new__(launch.RootPartnerHost);host.verify_intent=lambda *_:None;host._ids=lambda _: []
+    records={};host._record=lambda p,k,v:records.setdefault(k,v)
+    p=NS(digest="b"*64);ref={"synthetic":"success"}
+    host.retain_terminal(p,ref,dict(route_verified=True,observed_id="c"*64,process_exit_code=0,host_expiry=False))
+    assert records=={"result":dict(scope_sha256=p.digest,reference=ref,status="launch_verified",observed_id="c"*64)}
+
+
+def test_diagnostic_unknown_args_are_never_rendered():
+    from subprocess import TimeoutExpired
+    assert launch._launch_error_code(PermissionError("private /credential secret"))=="PERMISSION_DENIED"
+    assert launch._launch_error_code(PermissionError("BAO_RELAY_PEER_PIDFD malicious secret"))=="PERMISSION_DENIED"
+    assert launch._launch_error_code(TimeoutExpired(["private-token"],1))=="TIMEOUT"
+    assert launch._launch_error_code(ValueError("private payload"))=="INVALID_VALUE"
+    assert launch._launch_diagnostic({"private":"data"},"rogue",elapsed_ms=99999999,
+        result={"process_exit_code":"credential","host_expiry":"private","private":"secret"})=={
+            "phase":"recovery","code":"RETAINED_FAILURE_UNKNOWN","elapsed_ms":3700000,
+            "process_exit_code":None,"host_expiry":None}

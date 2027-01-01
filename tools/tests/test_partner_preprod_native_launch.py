@@ -128,7 +128,7 @@ class Decision(launch.SignedPartnerLaunchDecision):
         return native_readback(REFERENCE)
 
 
-@pytest.mark.parametrize("mode", ["ok", "denied", "failure", "already_verified", "not_admitted"])
+@pytest.mark.parametrize("mode", ["ok", "denied", "failure", "already_verified", "already_rolled_back", "not_admitted"])
 def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, mode):
     p, now = plan
     def admission(_):
@@ -148,7 +148,8 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
             host.events.append("cleanup")
             return True
     monkeypatch.setattr(launch, "ExactDockerLease", Process)
-    decision = Decision(outcome={"status": "prior_verified"} if mode == "already_verified" else None)
+    decision = Decision(outcome={"status": "prior_verified"} if mode == "already_verified" else
+        {"status":"verified_rolled_back"} if mode == "already_rolled_back" else None)
     if mode in {"denied", "failure", "not_admitted"}:
         with pytest.raises((RuntimeError, PermissionError)):
             launch.execute_finite_launch(p, pins={}, decision=decision, host=host, clock=lambda: now)
@@ -163,11 +164,11 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
             assert result == {"status": "launch_verified"}
             assert host.events == ["lock", "preflight", "intent", "launch", "cleanup", "terminal", "readback"]
         else:
-            assert result == {"status": "prior_verified"}
+            assert result == {"status": "prior_verified" if mode == "already_verified" else "verified_rolled_back"}
             assert host.events == ["lock"]
 
 
-@pytest.mark.parametrize("mapping",["exact","wrong_host","wrong_port","wrong_live_port","wrong_pin"])
+@pytest.mark.parametrize("mapping",["exact","unpublished_8080","published_8080","hostconfig_8080","empty_8080","unknown_null","undeclared_null","wrong_exposure","missing_live_port","unknown_protocol","wrong_host","wrong_port","wrong_live_port","wrong_pin"])
 def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan, mapping, monkeypatch):
     monkeypatch.setattr(launch, "engine_fingerprint", lambda: "e"*64)
     from types import SimpleNamespace
@@ -204,6 +205,24 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan, mapping, monkey
             published = row["HostConfig"]["PortBindings"]
             row["State"] = {"Running":True}
             row["NetworkSettings"] = {"Ports":deepcopy(published), "Networks":{launch.NETWORK:{}}}
+            if mapping in ("unpublished_8080", "published_8080", "hostconfig_8080", "empty_8080", "unknown_null", "undeclared_null", "wrong_exposure", "missing_live_port", "unknown_protocol"):
+                if mapping != "undeclared_null":
+                    row["Config"]["ExposedPorts"] = {"8000/tcp": {}, "8080/tcp": {}}
+                if mapping == "wrong_exposure":
+                    row["Config"]["ExposedPorts"]["9000/tcp"] = {}
+                row["NetworkSettings"]["Ports"]["8080/tcp"] = None
+                if mapping == "published_8080":
+                    row["NetworkSettings"]["Ports"]["8080/tcp"] = [{"HostIp": m["host_bind"], "HostPort": "18081"}]
+                if mapping == "hostconfig_8080":
+                    published["8080/tcp"] = [{"HostIp": m["host_bind"], "HostPort": "18081"}]
+                if mapping == "empty_8080":
+                    row["NetworkSettings"]["Ports"]["8080/tcp"] = []
+                if mapping == "unknown_null":
+                    row["NetworkSettings"]["Ports"]["9000/tcp"] = None
+                if mapping == "missing_live_port":
+                    row["NetworkSettings"]["Ports"].pop("8000/tcp")
+                if mapping == "unknown_protocol":
+                    row["NetworkSettings"]["Ports"]["8080/udp"] = None
             if mapping == "wrong_host":
                 published[str(m["container_port"])+"/tcp"][0]["HostIp"]="0.0.0.0"
             elif mapping == "wrong_port":
@@ -218,7 +237,7 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan, mapping, monkey
         pytest.fail("Unexpected command")
     port = launch.ExactDockerLease(p, REFERENCE, runner=run)
     assert port.run(now)["process_exit_code"] == 124
-    if mapping == "exact":
+    if mapping in ("exact", "unpublished_8080"):
         assert port._owned_id(identity,verify_binding=True)==identity
     else:
         code = "EXACT_MICROSOFT_HOST_READBACK" if mapping == "wrong_pin" else "EXACT_CONTAINER_PUBLISHED_BINDING"
@@ -839,3 +858,97 @@ def test_bao_relay_requires_both_exact_existing_approle_files(fault):
     else:
         assert launch._bao_relay_credentials(host)=={"role_id":"synthetic-role_id","secret_id":"synthetic-secret_id"}
         assert len(observed)==4
+
+
+def test_unverified_cleanup_diagnostic_is_never_a_terminal_or_replay_authority(plan,monkeypatch):
+    from contextlib import nullcontext
+    p,now=plan
+    host=object.__new__(launch.RootPartnerHost)
+    host.lock=lambda:nullcontext()
+    host.verify_exact_before=lambda *_:True
+    host.retain_intent=lambda *_:None
+    host.verify_intent=lambda *_:None
+    records={};host._record=lambda p,k,v:records.setdefault(k,v)
+    def run_lease(*_):
+        host._launch_failure=launch._launch_diagnostic("container_binding","EXACT_CONTAINER_PUBLISHED_BINDING",
+            elapsed_ms=1086)
+        launch.need(False,"EXACT_CONTAINER_PUBLISHED_BINDING")
+    host.run_lease=run_lease
+    host.retain_terminal=lambda *_:pytest.fail("unverified cleanup cannot mint a terminal receipt")
+    class Process:
+        def __init__(self,*_):pass
+        def cleanup(self):return False
+    monkeypatch.setattr(launch,"ExactDockerLease",Process)
+    monkeypatch.setattr(launch,"admission",lambda _:None)
+    with pytest.raises(PermissionError,match="EXACT_CLEANUP"):
+        launch.execute_finite_launch(p,pins={},decision=Decision(),host=host,clock=lambda:now)
+    assert set(records)=={"diagnostic"}
+    assert records["diagnostic"]==dict(scope_sha256=p.digest,reference=REFERENCE,status="launch_failure_diagnostic",
+        terminal_verified=False,cleanup_error_code="EXACT_CLEANUP",phase="container_binding",
+        code="EXACT_CONTAINER_PUBLISHED_BINDING",elapsed_ms=1086,process_exit_code=None,host_expiry=None)
+    # Existing authority still handles unresolved claim; diagnostics alone
+    # never complete it or allow another execution.
+    class Unresolved(Decision):
+        def authorize(self,*_,**__):raise PermissionError("original unresolved claim")
+    monkeypatch.setattr(launch,"ExactDockerLease",lambda *_:pytest.fail("no re-launch"))
+    with pytest.raises(PermissionError,match="original unresolved claim"):
+        launch.execute_finite_launch(p,pins={},decision=Unresolved(),host=host,clock=lambda:now)
+
+
+def test_actual_active_foreign_8080_binding_failure_is_recorded_not_replayed(plan,monkeypatch):
+    from copy import deepcopy
+    from datetime import datetime, timezone
+    from threading import Event
+    from types import SimpleNamespace as NS
+    p,_=plan
+    now=datetime.now(timezone.utc)
+    m=p.manifest
+    identity="d"*64
+    published={str(m["container_port"])+"/tcp":[{"HostIp":m["host_bind"],"HostPort":str(m["host_port"])}]}
+    row=dict(Id=identity,Name="/"+m["container"],Image=m["image"],
+        Config={"Labels":{"com.teamaot.jason.isolated-claim":REFERENCE["claim_id"],
+                 "com.teamaot.jason.isolated-scope":p.digest},
+                 "ExposedPorts":{"8000/tcp":{},"8080/tcp":{}}},
+        HostConfig=dict(NetworkMode=m["network"],Privileged=False,ReadonlyRootfs=True,
+            PortBindings=deepcopy(published),ExtraHosts=launch.microsoft_hosts(m["microsoft_ipv4"])),
+        Mounts=[dict(Type="bind",Source=x["source"],Destination=x["target"],RW=not x["read_only"]) for x in m["mounts"]],
+        State={"Running":True},NetworkSettings={"Networks":{m["network"]:{}},
+            "Ports":dict(deepcopy(published),**{"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"}]})})
+    stopped=Event();calls=[]
+    port=launch.ExactDockerLease(p,REFERENCE)
+    port._ids=lambda:[identity]
+    port._call=lambda *_:NS(returncode=0,stdout=launch.canonical([row]))
+    port.run=lambda _: (stopped.wait(5) and {"process_exit_code":137,"host_expiry":False})
+    def cleanup():
+        calls.append("cleanup");stopped.set();return True
+    port.cleanup=cleanup
+    host=object.__new__(launch.RootPartnerHost)
+    host.verify_intent=lambda *_:None
+    host.observe_route=lambda *_:pytest.fail("foreign published port must deny before probe")
+    with pytest.raises(PermissionError,match="EXACT_CONTAINER_PUBLISHED_BINDING"):
+        host.run_lease(p,REFERENCE,port,now)
+    assert calls==["cleanup"] and host._launch_failure["phase"]=="container_binding"
+    assert host._launch_failure["code"]=="EXACT_CONTAINER_PUBLISHED_BINDING"
+    assert host._launch_failure["process_exit_code"] is None
+
+
+def test_failed_actual_route_probe_is_diagnostic_only_not_success(plan):
+    from datetime import datetime, timezone
+    from threading import Event
+    p,_=plan
+    # Drive the existing actual poll loop with one owned running process;
+    # false metadata/401 route proof must not authorize success.
+    now=datetime.now(timezone.utc);seen=Event()
+    host=object.__new__(launch.RootPartnerHost);host.verify_intent=lambda *_:None
+    def route(_):seen.set();return False
+    host.observe_route=route
+    class Process:
+        def run(self,_):
+            assert seen.wait(5)
+            return {"process_exit_code":0,"host_expiry":False}
+        def _ids(self):return ["a"*64]
+        def _owned_id(self,*_,**__):return "a"*64
+        def cleanup(self):pytest.fail("a normal exit is handled by outer exact cleanup")
+    result=host.run_lease(p,REFERENCE,Process(),now)
+    assert seen.is_set() and result["route_verified"] is False
+    assert host._launch_failure["code"]=="ROUTE_NOT_VERIFIED" and host._launch_failure["process_exit_code"]==0
