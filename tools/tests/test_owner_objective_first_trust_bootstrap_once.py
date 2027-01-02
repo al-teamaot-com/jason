@@ -530,7 +530,21 @@ def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
     scope=dict(action=p.INITIAL_ANCHOR_ACTION,scope_schema_id=p.INITIAL_ANCHOR_SCHEMA)
     plan=SimpleNamespace(files=[dummy],digest="d"*64,scope=lambda:scope,
                          source_sha=candidate)
-    host=SimpleNamespace(lock=lambda:nullcontext(),inspect=lambda:plan)
+    # Inspection selects the independently installed Root namespace. Fail
+    # this real CLI regression if staged Teams imports occur beforehand.
+    import builtins
+    observed=[]
+    def inspect():
+        observed.append("root_inspected")
+        return plan
+    original_import=builtins.__import__
+    def import_checked(name, globals=None, locals=None, fromlist=(), level=0):
+        if name=="tools.owner_objective_initial_anchor_teams" and fromlist and "reviewed_profile" in fromlist:
+            assert observed==["root_inspected"],"signed Teams imported before installed Root proof"
+            observed.append("signed_module_imported")
+        return original_import(name,globals,locals,fromlist,level)
+    monkeypatch.setattr(builtins,"__import__",import_checked)
+    host=SimpleNamespace(lock=lambda:nullcontext(),inspect=inspect)
     monkeypatch.setattr(installed,"verify_bundle",lambda *args,**kwargs:p)
     monkeypatch.setattr(installed,"InitialAnchorHost",lambda *args:host)
     monkeypatch.setattr(bridge,"reviewed_profile",lambda plan:profile)
@@ -543,15 +557,18 @@ def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
                         "--reviewed",candidate,"--review-initial-teams",
                         "--rollback",previous])
     installed.main()
+    assert observed==["root_inspected","signed_module_imported"]
     result=json.loads(capsys.readouterr().out)
     assert result==dict(scope=scope,profile=material,profile_sha256=profile.sha256)
     assert reads==[p.INITIAL_ANCHOR_OFFER]
+    observed.clear()
     monkeypatch.setattr(sys,"argv",["current_install","--candidate",candidate,
                         "--reviewed",candidate,"--review-initial-teams",
                         "--rollback","f"*40])
     with pytest.raises(PermissionError,match="ROLLBACK"):
         installed.main()
     assert reads[-1]==p.INITIAL_ANCHOR_OFFER
+    assert observed==["root_inspected","signed_module_imported"]
 
 
 def test_signed_root_preflight_requires_original_store_profile_and_intent_absent(
