@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from dataclasses import replace
 
 from connectors.core.contracts import ConnectorTransportError
 from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
@@ -260,3 +261,77 @@ def test_missing_trusted_binding_denies_even_when_request_email_matches_acl() ->
     release = invocation.information_authorization.require_allowed(InformationAction.RELEASE)
     assert release.allowed is False
     assert release.reason_code == "SOURCE_PRINCIPAL_EMAIL_REQUIRED"
+
+
+def test_restricted_document_admin_fallback_requires_trusted_binding_and_missing_acl():
+    class Access:
+        def __init__(self):
+            self.calls = []
+        def permits_admin_document(self, **kwargs):
+            self.calls.append(kwargs)
+            return True
+    payload = _document_payload()
+    resource = payload["data"]["data"]
+    resource["relationships"] = {}
+    resource["attributes"]["my-glue"] = False
+    resource["attributes"]["organization-id"] = 42
+    access = Access()
+    result = ProviderReadInformationAuthorizingInvoker(
+        delegate=_Delegate(payload), bindings=_BindingResolver(replace(_binding(), client_id=None)), requester_access=access,
+    ).invoke(request=replace(_request(email="attacker@example.com"), client_id=None, arguments={"resource_id": "73"}), resolution=_resolution())
+    assert result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    assert access.calls[0]["email"] == "al@example.com"
+
+    resource["relationships"] = {"authorized-users": {"data": []}}
+    access.calls.clear()
+    result = ProviderReadInformationAuthorizingInvoker(
+        delegate=_Delegate(payload), bindings=_BindingResolver(replace(_binding(), client_id=None)), requester_access=access,
+    ).invoke(request=replace(_request(), client_id=None, arguments={"resource_id": "73"}), resolution=_resolution())
+    assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    assert not access.calls
+
+    resource["relationships"] = {}
+    result = ProviderReadInformationAuthorizingInvoker(
+        delegate=_Delegate(payload), bindings=_BindingResolver(None), requester_access=access,
+    ).invoke(request=replace(_request(email="al@example.com"), client_id=None, arguments={"resource_id": "73"}), resolution=_resolution())
+    assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    assert not access.calls
+
+
+def test_restricted_admin_fallback_denies_unidentified_document_or_organization():
+    class Access:
+        def permits_admin_document(self, **kwargs):
+            raise AssertionError("must not query without exact document scope")
+    for key in ("type", "id", "organization-id"):
+        payload = _document_payload()
+        resource = payload["data"]["data"]
+        resource["relationships"] = {}
+        resource["attributes"].update({"my-glue": False, "organization-id": 42})
+        if key == "organization-id":
+            del resource["attributes"][key]
+        else:
+            del resource[key]
+        result = ProviderReadInformationAuthorizingInvoker(
+            delegate=_Delegate(payload), bindings=_BindingResolver(_binding()), requester_access=Access(),
+        ).invoke(request=_request(), resolution=_resolution())
+        assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+
+
+def test_admin_fallback_denies_client_scope_and_mismatched_resource():
+    class Access:
+        def permits_admin_document(self, **kwargs):
+            raise AssertionError("must not query outside authenticated scope")
+    payload = _document_payload()
+    resource = payload["data"]["data"]
+    resource["relationships"] = {}
+    resource["attributes"].update({"my-glue": False, "organization-id": 42})
+    cases = [
+        (_binding(), replace(_request(), client_id=None, arguments={"resource_id": "73"})),
+        (replace(_binding(), client_id=None), replace(_request(), client_id="client-other", arguments={"resource_id": "73"})),
+        (replace(_binding(), client_id=None), replace(_request(), client_id=None, arguments={"resource_id": "74"})),
+    ]
+    for binding, request in cases:
+        result = ProviderReadInformationAuthorizingInvoker(
+            delegate=_Delegate(payload), bindings=_BindingResolver(binding), requester_access=Access(),
+        ).invoke(request=request, resolution=_resolution())
+        assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed

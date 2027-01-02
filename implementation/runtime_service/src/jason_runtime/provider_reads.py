@@ -550,9 +550,11 @@ def build_provider_read_invoker(
         provider_capability_map=_PROVIDER_CAPABILITY_MAP,
     )
     canonical = GovernedProviderReadConnectorInvoker(delegate=delegate)
+    from connectors.it_glue.requester_authorization import ItGlueRequesterAuthorization
     source_authorized = ProviderReadInformationAuthorizingInvoker(
         delegate=canonical,
         bindings=effective_bindings,
+        requester_access=ItGlueRequesterAuthorization(connectors[IT_GLUE_PROVIDER]),
     )
     from .client_boundary_enrollment_policy import enrollment_company_scope
     autotask_authorized = AutotaskImpersonationInformationAuthorizer(
