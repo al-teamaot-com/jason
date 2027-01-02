@@ -1,0 +1,7 @@
+# Temporary administrator-led maintenance only. Never part of the default unit.
+# Atomic creation and rollback require the parent directory of native_release_selection.py.
+# Keep both existing signature verification modules read-only.
+[Service]
+ReadWritePaths=/usr/local/lib/jason/scoped-backport/implementation/kernel
+ReadOnlyPaths=/usr/local/lib/jason/scoped-backport/implementation/kernel/signed_owner_release.py
+ReadOnlyPaths=/usr/local/lib/jason/scoped-backport/implementation/kernel/signed_owner_release_v2.py
