@@ -17,6 +17,10 @@ on:
       - "tools/tests/test_pmv4_e_root_trust_stage.py"
       - "tests/test_pmv4_*"
       - "infrastructure/pmv4-shadow-image/**"
+      - "infrastructure/pmv4-ticket-core/Dockerfile"
+      - "infrastructure/showcase/compose.yaml"
+      - "infrastructure/showcase/grafana/**"
+      - "config/observability/grafana-dashboard-manifest.json"
       - "implementation/runtime_service/src/jason_runtime/ticket_worker_*"
       - "implementation/runtime_service/src/jason_runtime/main.py"
       - "implementation/autonomous_remediation/playbook_*"
@@ -97,3 +101,126 @@ jobs:
           set -euo pipefail
           test "${GITHUB_REPOSITORY}" = "al-teamaot-com/jason"
           test ! -e /var/lib/jason/openclaw/autonomy-operational-work.sqlite3
+
+      - name: Build disposable Core candidate (not a production offer)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-release-evidence/core
+          docker build \
+            --build-arg JASON_RUNTIME_DEPENDENCY_IMAGE=jason-runtime:production \
+            --label "com.teamaot.jason.source_revision=$GITHUB_SHA" \
+            -t "jason-core-ci:$GITHUB_SHA" \
+            -f infrastructure/pmv4-ticket-core/Dockerfile .
+          docker run --rm --network none --entrypoint python \
+            "jason-core-ci:$GITHUB_SHA" -c \
+            'import importlib.util; assert importlib.util.find_spec("jason_runtime.ticket_worker_service") is not None'
+          docker image inspect --format '{{.Id}}' "jason-core-ci:$GITHUB_SHA" > ci-release-evidence/core/image-id.txt
+          docker image inspect --format '{{.Id}}' jason-runtime:production > ci-release-evidence/core/dependency-image-id.txt
+          printf '%s\n' "$GITHUB_SHA" > ci-release-evidence/core/source-sha.txt
+          printf '%s\n' 'disposable-ci-only; not production acceptance or an offer' > ci-release-evidence/core/scope.txt
+          (cd ci-release-evidence/core && sha256sum image-id.txt dependency-image-id.txt source-sha.txt scope.txt > SHA256SUMS)
+      - name: Export disposable Core candidate archive only on explicit dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save "jason-core-ci:$GITHUB_SHA" | gzip -n > ci-release-evidence/core/image.tar.gz
+          (cd ci-release-evidence/core && sha256sum image.tar.gz >> SHA256SUMS)
+      - name: Retain candidate build proof and any explicitly exported image
+        uses: actions/upload-artifact@v4
+        with:
+          name: disposable-core-candidate-${{ github.sha }}
+          path: ci-release-evidence/core/
+          if-no-files-found: error
+          retention-days: 1
+
+  grafana-disposable-provisioning:
+    name: Version-matched Grafana provisioning (no production)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Render and verify dashboard provisioning in an empty Grafana
+        shell: bash
+        env:
+          GRAFANA_ADMIN_PASSWORD: ci-fixture-not-a-real-secret
+        run: |
+          set -euo pipefail
+          docker compose -f infrastructure/showcase/compose.yaml config --quiet
+          image="$(docker compose -f infrastructure/showcase/compose.yaml config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["grafana"]["image"])')"
+          test "$image" = "grafana/grafana:12.2.1"
+          mkdir -p ci-release-evidence/grafana
+          name="jason-grafana-ci-$GITHUB_RUN_ID"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$name" \
+            --publish 127.0.0.1::3000 \
+            --env GF_SECURITY_ADMIN_USER=admin \
+            --env GF_SECURITY_ADMIN_PASSWORD="$GRAFANA_ADMIN_PASSWORD" \
+            --env GF_USERS_ALLOW_SIGN_UP=false \
+            --env GF_ANALYTICS_REPORTING_ENABLED=false \
+            --env GF_ANALYTICS_CHECK_FOR_UPDATES=false \
+            --volume "$PWD/infrastructure/showcase/grafana/provisioning:/etc/grafana/provisioning:ro" \
+            --volume "$PWD/infrastructure/showcase/grafana/dashboards:/var/lib/grafana/dashboards:ro" \
+            "$image" >/dev/null
+          export GRAFANA_CI_URL="http://$(docker port "$name" 3000/tcp)"
+          python3 - <<'PYGRAFANA'
+          import base64, hashlib, json, os, time, urllib.error, urllib.request
+          from pathlib import Path
+          data = json.loads(Path("config/observability/grafana-dashboard-manifest.json").read_text())
+          expected = {row["uid"]: row for row in data["dashboards"]}
+          assert expected and len(expected) == len(data["dashboards"])
+          for row in expected.values():
+              assert hashlib.sha256(Path(row["path"]).read_bytes()).hexdigest() == row["sha256"]
+          url = os.environ["GRAFANA_CI_URL"]
+          assert url.startswith("http://127.0.0.1:")
+          token = base64.b64encode(("admin:" + os.environ["GRAFANA_ADMIN_PASSWORD"]).encode()).decode()
+          def get(path):
+              request = urllib.request.Request(url + path, headers={"Authorization": "Basic " + token})
+              with urllib.request.urlopen(request, timeout=3) as response:
+                  return json.load(response)
+          deadline = time.monotonic() + 90
+          while True:
+              try:
+                  health = get("/api/health")
+                  assert health["version"] == "12.2.1"
+                  seen = {}
+                  for uid, row in expected.items():
+                      dashboard = get("/api/dashboards/uid/" + uid)["dashboard"]
+                      assert dashboard["uid"] == uid and dashboard["title"] == row["title"]
+                      seen[uid] = dashboard["title"]
+                  break
+              except (OSError, urllib.error.URLError, KeyError, AssertionError, ValueError):
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(2)
+          Path("ci-release-evidence/grafana/provisioning-proof.json").write_text(json.dumps({
+              "source_sha": os.environ["GITHUB_SHA"], "grafana_version": health["version"],
+              "expected_dashboards": len(expected), "verified_dashboards": len(seen),
+              "scope": "synthetic CI provisioning only; no production activation or query-data acceptance"
+          }, indent=2, sort_keys=True) + "\n")
+          PYGRAFANA
+          docker image inspect --format '{{.Id}}' "$image" > ci-release-evidence/grafana/image-id.txt
+          cp config/observability/grafana-dashboard-manifest.json ci-release-evidence/grafana/
+          (cd ci-release-evidence/grafana && sha256sum provisioning-proof.json image-id.txt grafana-dashboard-manifest.json > SHA256SUMS)
+      - name: Check out exact pre-repair dashboard fixture
+        uses: actions/checkout@v4
+        with:
+          ref: 5c1bc60551a254d1e8f54b32d228f2bbff5fd7be
+          path: ci-grafana-baseline
+          persist-credentials: false
+      - name: Verify disposable Grafana forward and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 infrastructure/showcase/tests/grafana_disposable_rollback.py
+          (cd ci-release-evidence/grafana && sha256sum forward-rollback-proof.json >> SHA256SUMS)
+      - name: Retain dashboard provisioning proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: disposable-grafana-provisioning
+          path: ci-release-evidence/grafana/
+          if-no-files-found: error
+          retention-days: 1

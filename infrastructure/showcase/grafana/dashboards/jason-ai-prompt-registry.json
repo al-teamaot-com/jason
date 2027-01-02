@@ -13,11 +13,12 @@
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "Material AI prompts registered for governance and observability. This count excludes test-only and trivial implementation strings.",
+      "description": "Material AI prompts registered for governance and observability. This count excludes test-only and trivial implementation strings. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -55,11 +56,12 @@
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "Number of registered prompts whose current source text no longer matches the registered SHA-256 fingerprint.",
+      "description": "Number of registered prompts whose current source text no longer matches the registered SHA-256 fingerprint. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -97,12 +99,13 @@
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "Percentage of registered prompts whose source text matches the registered prompt fingerprint.",
+      "description": "Percentage of registered prompts whose source text matches the registered prompt fingerprint. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "fieldConfig": {
         "defaults": {
           "max": 100,
           "min": 0,
-          "unit": "percent"
+          "unit": "percent",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -140,11 +143,12 @@
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "1 means every registered prompt has runtime invocation telemetry instrumented. 0 means the registry is visible but per-prompt call/latency/token metrics are not yet fully wired.",
+      "description": "1 means every registered prompt has runtime invocation telemetry instrumented. 0 means the registry is visible but per-prompt call/latency/token metrics are not yet fully wired. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -182,7 +186,7 @@
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "Secret-safe inventory of material AI prompts currently registered in Jason. Full prompt text remains in governed source and is intentionally not exported to Prometheus.",
+      "description": "Secret-safe inventory of material AI prompts currently registered in Jason. Full prompt text remains in governed source and is intentionally not exported to Prometheus. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "gridPos": {
         "h": 14,
         "w": 24,
@@ -245,14 +249,19 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "Every registered prompt should report 1. A 0 means the source changed, became unreadable, or the registry version/hash was not updated.",
+      "description": "Every registered prompt should report 1. A 0 means the source changed, became unreadable, or the registry version/hash was not updated. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -292,14 +301,19 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "Count of registered material prompts by the runtime surface they influence.",
+      "description": "Count of registered material prompts by the runtime surface they influence. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -339,7 +353,12 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     }
   ],
   "refresh": "30s",
@@ -360,5 +379,6 @@
   "timezone": "browser",
   "title": "Jason AI Prompt Registry",
   "uid": "jason-ai-prompt-registry",
-  "version": 1
+  "version": 1,
+  "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
 }

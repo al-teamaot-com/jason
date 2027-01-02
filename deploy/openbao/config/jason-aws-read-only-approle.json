@@ -1,0 +1,12 @@
+{
+  "bind_secret_id": true,
+  "secret_id_ttl": "24h",
+  "secret_id_num_uses": 1,
+  "token_policies": ["jason-aws-read-only"],
+  "token_no_default_policy": true,
+  "token_ttl": "5m",
+  "token_max_ttl": "5m",
+  "token_explicit_max_ttl": "5m",
+  "token_num_uses": 2,
+  "token_type": "service"
+}

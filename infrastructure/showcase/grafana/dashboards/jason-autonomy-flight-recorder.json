@@ -12,7 +12,7 @@
   "version": 2,
   "refresh": "15s",
   "editable": false,
-  "description": "Ticket-centric autonomous action audit console. Summary stays clean; open Details for full sanitized execution/result/verification evidence. Evidence only \u2014 never an authority source.",
+  "description": "Canonical current Core scan health is distinct from historical recorder data. Old recorder history is not a statement of current ticket processing.",
   "time": {
     "from": "now-24h",
     "to": "now"
@@ -33,44 +33,52 @@
   ],
   "panels": [
     {
-      "id": 1,
+      "id": 40,
       "type": "stat",
-      "title": "Autonomous actions today",
-      "description": "Actual governed autonomous mutations/actions; routine shadow reads are excluded.",
+      "title": "Core scan source available",
+      "description": "1 = coherent canonical ledger and attempt evidence; 0 = unavailable. No last-scan count is invented.",
       "gridPos": {
         "x": 0,
         "y": 0,
-        "w": 5,
+        "w": 6,
         "h": 4
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
+          "noValue": "Not verified",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Not verified",
+                  "color": "red",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Verified",
+                  "color": "green",
+                  "index": 1
+                }
               }
-            ]
-          },
-          "noValue": "0"
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -80,53 +88,60 @@
       },
       "targets": [
         {
+          "expr": "(jason_ticket_core_scan_source_available) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_autonomy_actions_today",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
-      "id": 2,
+      "id": 41,
       "type": "stat",
-      "title": "Verified today",
-      "description": "Autonomous actions with successful verification/readback.",
+      "title": "Latest completed scan fresh",
+      "description": "1 = verified successful scan within configured freshness, with no later failed attempt; 0 = not verified.",
       "gridPos": {
-        "x": 5,
+        "x": 6,
         "y": 0,
-        "w": 5,
+        "w": 6,
         "h": 4
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
+          "noValue": "Not verified",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Not verified",
+                  "color": "red",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Verified",
+                  "color": "green",
+                  "index": 1
+                }
               }
-            ]
-          },
-          "noValue": "0"
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -136,53 +151,60 @@
       },
       "targets": [
         {
+          "expr": "(jason_ticket_core_scan_fresh) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_autonomy_verified_today",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
-      "id": 3,
+      "id": 42,
       "type": "stat",
-      "title": "Failed / blocked today",
-      "description": "Failures or governance/provider blocks requiring review.",
+      "title": "Failed attempt since last success",
+      "description": "1 = worker recorded a later failed attempt; counts withheld until a true completed scan.",
       "gridPos": {
-        "x": 10,
+        "x": 12,
         "y": 0,
-        "w": 5,
+        "w": 6,
         "h": 4
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
+          "noValue": "Not verified",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "None recorded",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Failure recorded",
+                  "color": "red",
+                  "index": 1
+                }
               }
-            ]
-          },
-          "noValue": "0"
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -192,53 +214,43 @@
       },
       "targets": [
         {
+          "expr": "(jason_ticket_core_failure_since_success) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "sum(jason_autonomy_result_today{result=~\"failed|rejected|blocked|denied\"}) or vector(0)",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
-      "id": 4,
+      "id": 43,
       "type": "stat",
-      "title": "Waiting / recheck",
-      "description": "Current queue items waiting for more evidence/recheck.",
+      "title": "Last completed scan age",
+      "description": "Age of latest actually recorded successful scan; independent of newer failed attempts.",
       "gridPos": {
-        "x": 15,
+        "x": 18,
         "y": 0,
-        "w": 4,
+        "w": 6,
         "h": 4
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "s",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -248,75 +260,18 @@
       },
       "targets": [
         {
+          "expr": "(time() - jason_ticket_core_last_success_timestamp_seconds) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_autonomy_attention{state=\"waiting\"}",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
-        }
-      ]
-    },
-    {
-      "id": 5,
-      "type": "stat",
-      "title": "Active autonomy",
-      "description": "Current shadow/active autonomous attention items.",
-      "gridPos": {
-        "x": 19,
-        "y": 0,
-        "w": 5,
-        "h": 4
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "values": false,
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": ""
-        },
-        "orientation": "auto",
-        "textMode": "auto",
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "auto"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "jason_autonomy_attention{state=\"active\"}",
-          "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 10,
       "type": "table",
-      "title": "Autonomous ticket/action history",
-      "description": "Compact ticket-centric history. Open the Details cell only when you want the full sanitized execution plan, result/output, verification and audit IDs.",
+      "title": "Autonomous ticket/action history \u2014 legacy flight recorder",
+      "description": "Historical recorder evidence; source coverage and live rendering are not verified by canonical Core metrics. A missing or empty history is not proof of no activity.",
       "gridPos": {
         "x": 0,
         "y": 4,
@@ -658,8 +613,8 @@
     {
       "id": 20,
       "type": "stat",
-      "title": "Tickets evaluated",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Tickets evaluated \u2014 latest verified scan",
+      "description": "Canonical same-scan evidence. Missing or stale evidence is not zero.",
       "gridPos": {
         "x": 0,
         "y": 19,
@@ -668,32 +623,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -703,19 +649,18 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_scan{metric=\"evaluated\"}) and on(job,instance) (jason_ticket_core_scan_fresh == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_scan{metric=\"evaluated\"}",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 21,
       "type": "stat",
-      "title": "Provider items",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Provider items \u2014 latest verified scan",
+      "description": "Canonical same-scan evidence. Missing or stale evidence is not zero.",
       "gridPos": {
         "x": 6,
         "y": 19,
@@ -724,32 +669,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -759,19 +695,18 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_scan{metric=\"provider_items\"}) and on(job,instance) (jason_ticket_core_scan_fresh == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_scan{metric=\"provider_items\"}",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 22,
       "type": "stat",
-      "title": "Duplicate items",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Duplicate items \u2014 latest verified scan",
+      "description": "Canonical same-scan evidence. Missing or stale evidence is not zero.",
       "gridPos": {
         "x": 12,
         "y": 19,
@@ -780,32 +715,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -815,19 +741,18 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_scan{metric=\"duplicate_items\"}) and on(job,instance) (jason_ticket_core_scan_fresh == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_scan{metric=\"duplicate_items\"}",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 23,
       "type": "stat",
-      "title": "Eligible now",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Eligible now \u2014 latest verified scan",
+      "description": "Canonical same-scan evidence. Missing or stale evidence is not zero.",
       "gridPos": {
         "x": 18,
         "y": 19,
@@ -836,32 +761,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -871,19 +787,18 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_classification{state=\"eligible_now\"}) and on(job,instance) (jason_ticket_core_classification_available == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_classification{state=\"eligible_now\"}",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 24,
       "type": "stat",
-      "title": "Unsupported",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Unsupported \u2014 latest verified scan",
+      "description": "Canonical same-scan evidence. Missing or stale evidence is not zero.",
       "gridPos": {
         "x": 0,
         "y": 23,
@@ -892,32 +807,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -927,19 +833,18 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_classification{state=\"unsupported_capability\"}) and on(job,instance) (jason_ticket_core_classification_available == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_classification{state=\"unsupported_capability\"}",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 25,
       "type": "stat",
-      "title": "Governance blocked",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Governance blocked \u2014 latest verified scan",
+      "description": "Canonical same-scan evidence. Missing or stale evidence is not zero.",
       "gridPos": {
         "x": 6,
         "y": 23,
@@ -948,32 +853,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -983,19 +879,18 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_classification{state=\"governance_blocked\"}) and on(job,instance) (jason_ticket_core_classification_available == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_classification{state=\"governance_blocked\"}",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 26,
       "type": "stat",
-      "title": "Eligible never selected",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Eligible never selected \u2014 latest verified scan",
+      "description": "Canonical same-scan evidence. Missing or stale evidence is not zero.",
       "gridPos": {
         "x": 12,
         "y": 23,
@@ -1004,32 +899,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -1039,19 +925,18 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_eligible_never_selected) and on(job,instance) (jason_ticket_core_classification_available == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_eligible_never_selected",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     },
     {
       "id": 27,
       "type": "stat",
-      "title": "Oldest eligible age",
-      "description": "Autonomous ticket coverage telemetry from the current worker ledger.",
+      "title": "Oldest currently eligible: age since first seen",
+      "description": "Age since first observed by the worker for a ticket currently marked eligible, not time spent in eligible state. Missing, stale, or empty populations do not imply zero age.",
       "gridPos": {
         "x": 18,
         "y": 23,
@@ -1060,32 +945,23 @@
       },
       "datasource": {
         "type": "prometheus",
-        "uid": "prometheus"
+        "uid": "jason-prometheus"
       },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "noValue": "0"
+          "noValue": "Not verified"
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
-          "values": false,
           "calcs": [
             "lastNotNull"
           ],
-          "fields": ""
+          "fields": "",
+          "values": false
         },
         "orientation": "auto",
         "textMode": "auto",
@@ -1095,11 +971,10 @@
       },
       "targets": [
         {
+          "expr": "((jason_ticket_core_oldest_eligible_age_seconds) and on(job,instance) (jason_ticket_core_classification_available == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "refId": "A",
-          "expr": "jason_ticket_worker_oldest_eligible_age_seconds",
           "instant": true,
-          "range": false,
-          "legendFormat": ""
+          "range": false
         }
       ]
     }

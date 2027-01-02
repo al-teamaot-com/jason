@@ -180,7 +180,9 @@ def test_unsigned_fixed_closure_uses_original_signed_history_only(staged, monkey
     from test_controller_dependency_closure import dependency_plan
     from tools import pmv4_objective_controller_upgrade as binding
     s = staged
-    s.current["release_id"] = IDS[-1]
+    s.current["release_id"] = "release-" + "8"*16
+    assert s.current["release_id"] not in worker._HISTORY_IDS
+    monkeypatch.setattr(worker, "_HISTORY_LIVE", digest(s.current))
     for item in s.items.values():
         item["State"]["OOMKilled"] = False
     calls = []
@@ -243,13 +245,15 @@ def test_unsigned_fixed_closure_uses_original_signed_history_only(staged, monkey
 
 
 @pytest.mark.parametrize("fault", ["extra", "history", "prior", "missing", "wrong_action", "finance"])
-def test_staged_closure_scope_requires_exact_historical_commitments(fault):
+def test_staged_closure_scope_requires_exact_historical_commitments(fault, monkeypatch):
+    monkeypatch.setattr(worker, "_HISTORY_LIVE", "3"*64)
     from test_controller_dependency_closure import dependency_plan, scope_for
     from tools import pmv4_objective_controller_upgrade as binding
     scope = scope_for(dependency_plan())
     scope["staged_baseline"] = dict(prior_release_id=scope["prior_release_id"],
         offer_sha256="1"*64, receipt_sha256="2"*64, readback_sha256="3"*64,
         administrator_history_sha256="4"*64, peer_snapshot_sha256="5"*64)
+    binding.profile_for(scope, "7"*64)
     if fault == "extra": scope["staged_baseline"]["selected_path"] = "/tmp"
     if fault == "history": scope["staged_baseline"]["administrator_history_sha256"] = "x"
     if fault == "prior": scope["staged_baseline"]["prior_release_id"] = IDS[-1]

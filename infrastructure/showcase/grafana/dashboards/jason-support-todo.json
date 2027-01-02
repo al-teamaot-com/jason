@@ -28,7 +28,13 @@
         }
       ],
       "title": "Open Support Items",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
@@ -49,7 +55,13 @@
         }
       ],
       "title": "To Do Items",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
@@ -99,7 +111,13 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
@@ -149,7 +167,13 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     }
   ],
   "refresh": "30s",
@@ -172,5 +196,6 @@
   "title": "Jason Support & To Do",
   "uid": "jason-support-todo",
   "version": 1,
-  "weekStart": ""
+  "weekStart": "",
+  "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
 }

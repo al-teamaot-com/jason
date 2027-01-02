@@ -9,11 +9,17 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+import json
+import logging
+import os
 import re
+import stat
 import urllib.request
 
+from connectors.aws.credential_binding import AwsCredentialBinding, AwsRoleBinding
 from connectors.aws.roles_anywhere_read import (
-    CAPABILITIES, LOGICAL_SECRET, SECRET_FIELDS, WorkerReadProfile,
+    HELPER, _open_verified_helper,
+    CAPABILITIES, INVOICE_SUMMARY, LOGICAL_SECRET, SECRET_FIELDS, WorkerReadProfile,
     WorkerAwsInventoryConnector, dormant_worker_connector,
 )
 from connectors.core.contracts import ConnectorContext, ConnectorRequest, ConnectorResult
@@ -57,6 +63,72 @@ class AwsReadAdmission:
                  and isinstance(self.role_id_path, Path) and self.role_id_path.is_absolute()
                  and isinstance(self.secret_id_path, Path) and self.secret_id_path.is_absolute()
                  and self.role_id_path != self.secret_id_path)
+
+
+_ADMISSION_FILE = Path("/etc/jason-aws-read.json")
+_BROKER_DIR = Path("/run/jason-secrets/openbao/aws-read-only")
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    _require(len(result) == len(pairs))
+    return result
+
+
+def _invoice_profile(doc):
+    _require(type(doc) is dict and set(doc) == {
+        "account_id", "role_arn", "profile_arn", "trust_anchor_arn", "session_name",
+        "certificate_sha256", "helper_sha256", "client_id", "policy_id", "year", "month",
+        "profile_sha256", "openbao_url",
+    })
+    role = AwsRoleBinding(LOGICAL_SECRET, doc["role_arn"],
+                          session_name_prefix=doc["session_name"], duration_seconds=900)
+    region = "us-east-1"  # Fixed AWS invoice service endpoint.
+    profile = WorkerReadProfile(
+        enabled=True, binding=AwsCredentialBinding(doc["account_id"], None, role, home_region=region),
+        trust_anchor_arn=doc["trust_anchor_arn"], profile_arn=doc["profile_arn"],
+        roles_region=region, expected_session_name=doc["session_name"],
+        worker_certificate_sha256=doc["certificate_sha256"], helper_sha256=doc["helper_sha256"],
+        client_id=doc["client_id"], policy_id=doc["policy_id"],
+        capabilities=frozenset({INVOICE_SUMMARY}), allowed_regions=frozenset({region}),
+        invoice_period=(doc["year"], doc["month"]),
+    )
+    now = datetime.now(timezone.utc)
+    _require(profile.digest == doc["profile_sha256"] and profile.invoice_period < (now.year, now.month))
+    return profile
+
+
+def _readonly_file(path, *, broker=False):
+    meta = path.lstat()
+    _require(path.resolve(strict=True) == path and stat.S_ISREG(meta.st_mode)
+             and meta.st_uid == 0 and meta.st_nlink == 1 and 0 < meta.st_size <= 8192
+             and os.statvfs(path).f_flag & os.ST_RDONLY and os.access(path, os.R_OK))
+    if broker:
+        _require(meta.st_gid == os.getegid() and stat.S_IMODE(meta.st_mode) == 0o440)
+    else:
+        _require(meta.st_gid == 0 and not meta.st_mode & 0o022)
+
+
+def load_invoice_admission(openbao_url: str) -> AwsReadAdmission | None:
+    """Opt in only from trusted read-only mounts. Never read broker credentials at startup."""
+    try:
+        try:
+            _ADMISSION_FILE.lstat()
+        except FileNotFoundError:
+            return None
+        _readonly_file(_ADMISSION_FILE)
+        doc = json.loads(_ADMISSION_FILE.read_bytes(), object_pairs_hook=_unique_fields)
+        profile = _invoice_profile(doc)
+        _require(doc["openbao_url"] == openbao_url)
+        role_id, secret_id = _BROKER_DIR / "role_id", _BROKER_DIR / "secret_id"
+        for path in (role_id, secret_id):
+            _readonly_file(path, broker=True)
+        _require(os.statvfs(HELPER).f_flag & os.ST_RDONLY)
+        os.close(_open_verified_helper(profile.helper_sha256))
+        return AwsReadAdmission(profile, profile.digest, "aot", role_id, secret_id)
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError, RecursionError):
+        logging.getLogger(__name__).warning("AWS_INVOICE_ADMISSION_DENIED")
+        return None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -167,6 +239,14 @@ class AwsReadInvoker:
         _require(type(result) is ConnectorResult and result.capability == request.capability_name
                  and result.provider == "aws" and result.coverage_complete is True)
         classification = InformationHandlingClass.METADATA_ONLY
+        if request.capability_name == INVOICE_SUMMARY:
+            # Release only the validated count for the pinned month.
+            data = result.data
+            _require(set(data) == {"year", "month", "summary_count"}
+                     and all(type(v) is int for v in data.values())
+                     and (data["year"], data["month"]) == p.invoice_period
+                     and data["summary_count"] >= 0)
+            classification = InformationHandlingClass.RELEASABLE
         auth = InformationAuthorizationEnvelope(
             handling_class=classification,
             decisions={action: InformationAuthorizationDecision(
@@ -199,7 +279,9 @@ def register_aws_read_runtime(*, admission: AwsReadAdmission | None, maintenance
     definitions = []
     for name in sorted(names):
         base = _read_capability(now=now, capability_name=name, display_name=name,
-            business_purpose="Bound AWS resource metadata inventory only.", resource_types=name,
+            business_purpose=("Count single-account buyer summaries for one closed month."
+                              if name == INVOICE_SUMMARY else "Bound AWS resource metadata inventory only."),
+            resource_types=name,
             operation="list", selector_keys="", fact_hints="AWS exact inventory",
             authoritative_change_sources=("AWS API reference",),
             client_isolation_required=admission.profile.client_id is not None)

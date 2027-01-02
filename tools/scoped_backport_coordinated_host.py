@@ -622,6 +622,69 @@ def required_container(name: str) -> dict:
     return item
 
 
+# Exact bindings only. No caller-supplied paths, SES credentials or environment flags.
+_AWS_ROLE = "/opt/jason/bootstrap/secrets/openbao/aws-read-only-approle"
+_AWS_DEST = "/run/jason-secrets/openbao/aws-read-only"
+_AWS_HELPER = "/usr/local/bin/aws_signing_helper"
+AWS_INVOICE_MOUNTS = (
+    ("bind", _AWS_HELPER, _AWS_HELPER, False),
+    ("bind", "/etc/jason-owner-release/aws-read.json", "/etc/jason-aws-read.json", False),
+    ("bind", _AWS_ROLE + "/role-id", _AWS_DEST + "/role_id", False),
+    ("bind", _AWS_ROLE + "/secret-id", _AWS_DEST + "/secret_id", False),
+)
+
+
+def aws_invoice_bindings(m: Mapping, item: Mapping) -> tuple[tuple, ...]:
+    co.validate_manifest(m)
+    if (m["profile"] != co.AWS_INVOICE_PROFILE or item["Name"] != "/jason-runtime"
+            or item["Config"]["User"] != "1000:1000" or not item["HostConfig"]["ReadonlyRootfs"]):
+        deny("AWS_INVOICE_RUNTIME_ONLY")
+    for row in item.get("Mounts") or []:
+        dest = Path(row["Destination"])
+        if any(dest == Path(d) or dest in Path(d).parents or Path(d) in dest.parents
+               or row["Source"] == src for _, src, d, _ in AWS_INVOICE_MOUNTS):
+            deny("AWS_INVOICE_BIND_CONFLICT")
+    helper, config, role, secret = [Path(b[1]) for b in AWS_INVOICE_MOUNTS]
+    for path in (config, helper, role, secret):
+        trusted_directory(path.parent)
+    if config.lstat().st_gid != 0 or helper.lstat().st_gid != 0:
+        deny("AWS_INVOICE_FILE_GROUP")
+    raw = exact_file(config, uid=0, mode=0o644, max_size=8192)
+    if sha256(raw).hexdigest() != m["aws_admission_sha256"]:
+        deny("AWS_INVOICE_ADMISSION_CHANGED")
+    def unique(pairs):
+        if len(pairs) != len(dict(pairs)):
+            deny("AWS_INVOICE_DUPLICATE_FIELD")
+        return dict(pairs)
+
+    # The isolated Runtime preflight supplies the profile pin. Root never
+    # imports candidate code or reads broker values to recompute it.
+    try:
+        doc = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        deny("AWS_INVOICE_ADMISSION_INVALID")
+    if (not isinstance(doc, dict) or set(doc) != {
+            "account_id", "role_arn", "profile_arn", "trust_anchor_arn", "session_name",
+            "certificate_sha256", "helper_sha256", "client_id", "policy_id", "year", "month",
+            "profile_sha256", "openbao_url"}
+            or doc["profile_sha256"] != m["aws_profile_sha256"]):
+        deny("AWS_INVOICE_PROFILE_MISMATCH")
+    urls = [v.partition("=")[2].strip() for v in item["Config"]["Env"]
+            if v.startswith("JASON_OPENBAO_URL=")]
+    if (len(urls) > 1
+            or doc.get("openbao_url") != (urls[0] if urls else "http://openbao:8200")):
+        deny("AWS_INVOICE_BROKER_MISMATCH")
+    if sha256(exact_file(helper, uid=0, mode=0o755, max_size=128*1024*1024)).hexdigest() != doc.get("helper_sha256"):
+        deny("AWS_INVOICE_HELPER_CHANGED")
+    for path in (role, secret):  # Metadata only. Never read broker values.
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 1000
+                or stat.S_IMODE(info.st_mode) != 0o440 or info.st_nlink != 1
+                or not 0 < info.st_size <= 8192):
+            deny("AWS_INVOICE_BROKER_CUSTODY")
+    return AWS_INVOICE_MOUNTS
+
+
 def extra_mount_required(mounts: list[tuple], expected: tuple, *, error: str = "COORDINATED_OWNER_UAT_MOUNT_CONFLICT") -> bool:
     """Preserve a pre-existing exact read-only bind; deny any conflict or duplicate."""
     matches = [mount for mount in mounts if mount[2] == expected[2]]
@@ -1124,6 +1187,9 @@ class CoordinatedHost(NativeScopedBackportHost):
                 if extra_mount_required(mounts, OWNER_UAT_BIND):
                     args.extend(("--add-readonly-bind", OWNER_UAT_READBACK_DIRECTORY + ":" + OWNER_UAT_READBACK_DIRECTORY))
         activation_mounts = getattr(self, "activation_mounts", {}).get(name, ())
+        if m["profile"] == co.AWS_INVOICE_PROFILE:
+            if activation_mounts != aws_invoice_bindings(m, required_container(name)):
+                deny("AWS_INVOICE_BINDINGS_CHANGED")
         if activation_mounts:
             mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
                       for row in required_container(name).get("Mounts", [])]
@@ -1226,6 +1292,11 @@ class CoordinatedHost(NativeScopedBackportHost):
             if self.canary_environment:
                 trusted_directory(Path(OWNER_UAT_READBACK_DIRECTORY))
         writer_env, self.activation_mounts = it_glue_release_bindings(self.repo, manifest)
+        if manifest["profile"] == co.AWS_INVOICE_PROFILE:
+            if writer_env or self.canary_environment or self.activation_mounts:
+                deny("AWS_INVOICE_OTHER_ACTIVATION")
+            self.activation_mounts = {
+                "jason-runtime": aws_invoice_bindings(manifest, required_container("jason-runtime"))}
         if writer_env:
             if self.canary_environment:
                 deny("COORDINATED_IT_GLUE_WRITER_OTHER_ACTIVATION")
