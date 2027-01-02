@@ -84,6 +84,33 @@ def test_bad_parameters_refused(metric, top_n):
         rank_fleet_usage(source([device(1, 10)]), metric=metric, top_n=top_n)
 
 
+@pytest.mark.parametrize("report_mode", ["rank", "list"])
+@pytest.mark.parametrize("coverage_flag", [False, None, "false", "true", 1, 1.0, [True]])
+def test_malformed_inventory_coverage_refused(report_mode, coverage_flag):
+    payload = source([device(1, 10)])
+    payload["inventory_coverage_verified"] = coverage_flag
+
+    with pytest.raises(ValueError, match="fleet inventory coverage is incomplete"):
+        rank_fleet_usage(payload, report_mode=report_mode)
+
+
+@pytest.mark.parametrize("report_mode", ["rank", "list"])
+def test_missing_inventory_coverage_refused(report_mode):
+    payload = source([device(1, 10)])
+    del payload["inventory_coverage_verified"]
+
+    with pytest.raises(ValueError, match="fleet inventory coverage is incomplete"):
+        rank_fleet_usage(payload, report_mode=report_mode)
+
+
+@pytest.mark.parametrize("report_mode", ["rank", "list"])
+def test_verified_inventory_coverage_accepted(report_mode):
+    result = rank_fleet_usage(source([device(1, 10)]), report_mode=report_mode)
+
+    assert result["inventory_coverage_verified"] is True
+    assert result["selected_device_count"] == 1
+
+
 class Store:
     def __init__(self):
         self.arguments = None
