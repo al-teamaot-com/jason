@@ -188,7 +188,7 @@ jobs:
                       assert dashboard["uid"] == uid and dashboard["title"] == row["title"]
                       seen[uid] = dashboard["title"]
                   break
-              except (urllib.error.URLError, KeyError, AssertionError, ValueError):
+              except (OSError, urllib.error.URLError, KeyError, AssertionError, ValueError):
                   if time.monotonic() >= deadline:
                       raise
                   time.sleep(2)
