@@ -10,8 +10,10 @@ import binascii
 import hashlib
 import re
 from dataclasses import dataclass
+from typing import Mapping
 
-from .xlsx_preflight import MAX_WORKBOOK_BYTES, WorkbookPreflightError, preview_xlsx
+from .xlsx_preflight import MAX_WORKBOOK_BYTES, WorkbookPreflightError
+from .structured_contact_preflight import preview_contact_file
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _SOURCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
@@ -29,9 +31,10 @@ class VerifiedExcelHandoff:
 def verify_excel_handoff(
     *, workbook_base64: str, source_sha256: str,
     source_reference: str, filename: str,
+    column_mapping: Mapping[str, str] | None = None,
 ) -> VerifiedExcelHandoff:
     """Validate original artifact and preflight before provider or approval work."""
-    if (not isinstance(filename, str) or not filename.lower().endswith(".xlsx")
+    if (not isinstance(filename, str) or not filename.lower().endswith((".xlsx", ".csv"))
             or "/" in filename or "\\" in filename or len(filename) > 128
             or not isinstance(source_reference, str)
             or not _SOURCE.fullmatch(source_reference)
@@ -47,9 +50,9 @@ def verify_excel_handoff(
         raise WorkbookPreflightError("Workbook size invalid")
     if hashlib.sha256(workbook).hexdigest() != source_sha256:
         raise WorkbookPreflightError("Workbook hash mismatch")
-    if not workbook.startswith(b"PK\x03\x04"):
+    if filename.lower().endswith(".xlsx") and not workbook.startswith(b"PK\x03\x04"):
         raise WorkbookPreflightError("XLSX archive header invalid")
-    preview = preview_xlsx(workbook)
+    preview = preview_contact_file(workbook, filename=filename, column_mapping=column_mapping)
     if preview.rejected or not 1 <= len(preview.accepted) <= 25:
         raise WorkbookPreflightError("Workbook is not eligible for the 25-contact pilot")
     return VerifiedExcelHandoff(
