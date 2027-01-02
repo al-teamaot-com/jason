@@ -79,6 +79,7 @@ class StaticPlanningContextProvider:
     def read(self, request: PlanningContextRequest) -> PlanningContextView:
         query = request.query.strip().casefold()
         matched = []
+        truncated = False
         for record in self.records:
             if query:
                 values = []
@@ -89,12 +90,13 @@ class StaticPlanningContextProvider:
                         values.append(str(value).casefold())
                 if not any(query in value for value in values):
                     continue
-            matched.append(dict(record))
-            if len(matched) >= request.limit:
+            if len(matched) == request.limit:
+                truncated = True
                 break
+            matched.append(dict(record))
         return PlanningContextView(
             view_name=self.view_name,
             items=tuple(matched),
             authoritative=True,
-            truncated=len(matched) >= request.limit and len(self.records) > len(matched),
+            truncated=truncated,
         )

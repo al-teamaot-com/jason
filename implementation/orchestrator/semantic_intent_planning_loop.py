@@ -210,6 +210,8 @@ class BoundedSemanticIntentPlanningLoop:
                     request.view,
                     repr(sorted((str(key), repr(value)) for key, value in request.query.items())),
                 )
+                satisfied_requests = {item for item in satisfied_requests if item[0] != request.view}
+                reconciled_satisfied_requests.discard(request_signature)
                 satisfied_requests.add(request_signature)
                 context[request.view] = dict(snapshot)
 
@@ -265,6 +267,8 @@ class BoundedSemanticIntentPlanningLoop:
                 snapshot = self.context_reader.read(request=request, intent=dict(intent))
                 _reject_forbidden_keys(snapshot)
                 context.pop("context_request_feedback", None)
+                satisfied_requests = {item for item in satisfied_requests if item[0] != request.view}
+                reconciled_satisfied_requests.discard(request_signature)
                 satisfied_requests.add(request_signature)
                 context_requests += 1
                 context[request.view] = dict(snapshot)
