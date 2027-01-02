@@ -9,6 +9,7 @@ from orchestrator.provider_mutation_capability_catalog import (
     SERVICE_TICKET_NOTE_CREATE,
     SERVICE_TICKET_NOTE_UPDATE,
     SERVICE_TICKET_UPDATE,
+    SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE,
     autotask_mutation_capability_definitions,
 )
 
@@ -32,7 +33,7 @@ def test_autotask_mutation_catalog_contains_only_approved_pilot_operations() -> 
         SERVICE_TICKET_NOTE_CREATE,
         SERVICE_TICKET_NOTE_UPDATE,
     }.issubset(AUTOTASK_MUTATION_CAPABILITIES)
-    assert all("delete" not in item.capability_name for item in definitions)
+    assert {item.capability_name for item in definitions if item.capability_name.endswith(".delete")} == {SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE}
     assert any(name.startswith("service.product.") for name in AUTOTASK_MUTATION_CAPABILITIES)
     assert any(name.startswith("service.service.") for name in AUTOTASK_MUTATION_CAPABILITIES)
     assert any(name.startswith("service.purchase.order.") for name in AUTOTASK_MUTATION_CAPABILITIES)
@@ -66,7 +67,7 @@ def test_create_operations_are_non_idempotent_and_updates_are_conditional() -> N
                 definition.idempotency_behavior
                 is IdempotencyBehavior.NON_IDEMPOTENT
             )
-        elif name.endswith(".update"):
+        elif name.endswith((".update", ".delete")):
             assert (
                 definition.idempotency_behavior
                 is IdempotencyBehavior.CONDITIONALLY_IDEMPOTENT
