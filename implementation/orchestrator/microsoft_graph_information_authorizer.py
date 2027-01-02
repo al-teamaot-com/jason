@@ -251,3 +251,56 @@ class MicrosoftGraphInformationAuthorizer:
             telemetry=invocation.telemetry,
             information_authorization=authorization,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class MicrosoftMailboxPurposeInformationAuthorizer:
+    """Require the existing exact client authority before fetching or releasing data.
+
+    This is a dormant source component. Runtime registration must supply the
+    existing execution-context enforcer and an independent connector entitlement.
+    """
+    delegate: CapabilityInvoker
+    bindings: TrustedPrincipalBindingResolver
+    authority_context: Any
+
+    def _authorized(self, request: OrchestrationRequest, resolution: CapabilityResolutionResult) -> bool:
+        if (request.capability_name != "identity.mailbox.purpose.read"
+                or resolution.capability_name != request.capability_name
+                or resolution.selected_provider_id != "microsoft_graph_group_read"
+                or request.organization_id != "aot"
+                or request.requester_kind != "human"
+                or request.orchestration_mode is not OrchestrationMode.EXECUTE
+                or request.permission_mode != "observe"
+                or not request.authority_allowed or not request.authority_context_id
+                or not isinstance(request.client_id, str) or not request.client_id.strip()
+                or self.bindings is None or self.authority_context is None):
+            return False
+        binding = self.bindings.find_active_by_jason_identity(jason_identity_id=request.principal_id)
+        if (binding is None or getattr(binding, "status", None) != "active"
+                or getattr(binding, "jason_identity_id", None) != request.principal_id
+                or getattr(binding, "client_id", None) not in (None, request.client_id)):
+            return False
+        return self.authority_context.validate(request) is None
+
+    def invoke(self, *, request: OrchestrationRequest,
+               resolution: CapabilityResolutionResult) -> InvocationResult:
+        if not self._authorized(request, resolution):
+            raise PermissionError("M365_MAILBOX_PURPOSE_REQUESTER_DENIED")
+        invocation = self.delegate.invoke(request=request, resolution=resolution)
+        if not self._authorized(request, resolution):
+            raise PermissionError("M365_MAILBOX_PURPOSE_REQUESTER_REVOKED")
+        sensitivity = assess_sensitive_evidence(invocation.output)
+        base = _authorized_envelope(capability_name=resolution.capability_name,
+                                    sensitive=sensitivity.sensitive)
+        authorization = InformationAuthorizationEnvelope(
+            handling_class=base.handling_class, decisions=base.decisions,
+            source_provider="microsoft_graph_group_read",
+            source_resource_type=resolution.capability_name,
+            source_scope=request.client_id,
+        )
+        return InvocationResult(
+            output=invocation.output, artifact_references=invocation.artifact_references,
+            attempts=invocation.attempts, telemetry=invocation.telemetry,
+            information_authorization=authorization,
+        )
