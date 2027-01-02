@@ -324,14 +324,20 @@ class FinancialStatementMaintenance:
         if not 0 <= self.run_hour <= 23:
             raise ValueError("run_hour must be 0-23")
 
-    def tick(self) -> bool:
+    def _run_due(self, *, immediate: bool) -> Mapping[str, Any] | None:
         current = self.now()
         local = current.astimezone(self.timezone)
         run_date = local.date().isoformat()
-        if local.hour < self.run_hour or not self.state.can_attempt(run_date, current):
-            return False
-        self.run_once(now=current)
-        return True
+        if (not immediate and local.hour < self.run_hour) or not self.state.can_attempt(run_date, current):
+            return None
+        return self.run_once(now=current)
+
+    def tick(self) -> bool:
+        return self._run_due(immediate=False) is not None
+
+    def run_now(self) -> Mapping[str, Any] | None:
+        """Run today's ordinary job early, retaining daily deduplication and retry."""
+        return self._run_due(immediate=True)
 
     def _record_event(self, run_date, when, kind, details):
         event_hash = self.state.event(run_date, when, kind, details)

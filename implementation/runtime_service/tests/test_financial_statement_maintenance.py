@@ -332,3 +332,20 @@ def test_canonical_audit_failure_blocks_folder_creation(tmp_path):
         worker.run_once(now=datetime(2026,11,17,11,tzinfo=timezone.utc))
     assert client.created==0
     assert client.moves==[]
+
+
+def test_immediate_statement_run_reuses_daily_audit_and_dedup(tmp_path, monkeypatch):
+    client = FakeSharePoint()
+    monkeypatch.setattr(mod, "extract_pdf_text", lambda data: data.decode())
+    state = SQLiteFinancialStatementState(tmp_path / "state.sqlite3")
+    clock = [datetime(2026, 11, 5, 19, 0, tzinfo=timezone.utc)]
+    worker = FinancialStatementMaintenance(
+        client=client, state=state, tenant_id="tenant", drive_id="drive",
+        run_hour=17, audit=FakeAudit(), now=lambda: clock[0])
+    assert worker.tick() is False
+    assert worker.run_now()["success"] is True
+    assert state.completed("2026-11-05")
+    assert state.verify_event_chain()
+    clock[0] = datetime(2026, 11, 5, 22, 0, tzinfo=timezone.utc)
+    assert worker.tick() is False
+    assert worker.run_now() is None

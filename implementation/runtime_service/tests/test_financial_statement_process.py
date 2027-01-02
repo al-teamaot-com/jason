@@ -70,3 +70,60 @@ def test_second_process_cannot_construct_writer(tmp_path,monkeypatch):
     with (state/'process.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):p.main(['--config',str(path)])
+
+
+def test_run_once_disabled_denies_before_worker(tmp_path, monkeypatch):
+    path=tmp_path/'config.json'
+    path.write_text(json.dumps(config(tmp_path)))
+    monkeypatch.setattr(p,'build_worker',lambda *_:pytest.fail('disabled writer'))
+    with pytest.raises(SystemExit) as exc:
+        p.main(['--config',str(path),'--run-once'])
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize('success,completed,initial_chain,final_chain,code', [
+    (True,True,True,True,None),
+    (False,False,True,True,1),
+    (True,False,True,True,1),
+    (True,True,False,False,1),
+    (True,True,True,False,1),
+])
+def test_run_once_checks_audit_and_emits_no_document_details(
+        tmp_path,monkeypatch,capsys,success,completed,initial_chain,final_chain,code):
+    from types import SimpleNamespace
+    cfg=config(tmp_path);cfg['enabled']=True
+    path=tmp_path/'config.json';path.write_text(json.dumps(cfg))
+    state=tmp_path/'state';state.mkdir()
+    monkeypatch.setattr(p,'STATE',state)
+    chains=iter([initial_chain,final_chain])
+    called=[]
+    row=dict(run_date='2026-12-28',success=success,files_discovered=2,
+        classified=1,moved=1,already_canonical=0,duplicates=0,
+        ambiguous_or_unclassified=1,errors=[{'path':'private-document.pdf'}])
+    worker=SimpleNamespace(state=SimpleNamespace(completed=lambda _:completed,
+        verify_event_chain=lambda:next(chains)),run_now=lambda:called.append(True) or row)
+    monkeypatch.setattr(p,'build_worker',lambda *_:worker)
+    if code is None:
+        p.main(['--config',str(path),'--run-once'])
+    else:
+        with pytest.raises(SystemExit) as exc:
+            p.main(['--config',str(path),'--run-once'])
+        assert exc.value.code==code
+    out=capsys.readouterr().out
+    assert 'private-document.pdf' not in out
+    assert bool(called) is initial_chain
+    assert json.loads(out)['status']==('verified' if code is None else
+        'audit_chain_invalid' if not initial_chain else 'incomplete')
+
+
+def test_run_once_does_not_override_active_process_lock(tmp_path,monkeypatch):
+    import fcntl
+    cfg=config(tmp_path);cfg['enabled']=True
+    path=tmp_path/'config.json';path.write_text(json.dumps(cfg))
+    state=tmp_path/'state';state.mkdir()
+    monkeypatch.setattr(p,'STATE',state)
+    monkeypatch.setattr(p,'build_worker',lambda *_:pytest.fail('concurrent writer'))
+    with (state/'process.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            p.main(['--config',str(path),'--run-once'])

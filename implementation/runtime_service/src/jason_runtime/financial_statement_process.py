@@ -84,11 +84,15 @@ def preflight(worker) -> dict:
 def main(argv=None):
     parser=argparse.ArgumentParser()
     parser.add_argument('--config',type=Path,default=CONFIG)
-    parser.add_argument('--preflight',action='store_true')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--preflight',action='store_true')
+    mode.add_argument('--run-once',action='store_true')
     args=parser.parse_args(argv)
     cfg=load_config(args.config)
     if not cfg['enabled'] and not args.preflight:
         print(json.dumps({'status':'disabled'}), flush=True)
+        if args.run_once:
+            raise SystemExit(1)
         return
     os.umask(0o077)
     STATE.mkdir(parents=True,exist_ok=True)
@@ -98,6 +102,27 @@ def main(argv=None):
         worker=build_worker(cfg,STATE)
         if args.preflight:
             print(json.dumps(preflight(worker),sort_keys=True));return
+        if args.run_once:
+            # Same enabled configuration, provider identity, process lock,
+            # daily audit, and retry gate as the scheduled worker.
+            if not worker.state.verify_event_chain():
+                print(json.dumps({'status':'audit_chain_invalid'}),flush=True)
+                raise SystemExit(1)
+            result=worker.run_now()
+            if result is None:
+                print(json.dumps({'status':'not_due_or_already_completed'}),flush=True)
+                raise SystemExit(2)
+            verified=(result.get('success') is True
+                      and worker.state.completed(result['run_date'])
+                      and worker.state.verify_event_chain())
+            # Do not emit document paths or provider errors on stdout.
+            counts={key:result[key] for key in ('files_discovered','classified',
+                'moved','already_canonical','duplicates','ambiguous_or_unclassified')}
+            print(json.dumps({'status':'verified' if verified else 'incomplete',
+                'run_date':result['run_date'], **counts},sort_keys=True),flush=True)
+            if not verified:
+                raise SystemExit(1)
+            return
         stopping=False
         def stop(*_):
             nonlocal stopping
