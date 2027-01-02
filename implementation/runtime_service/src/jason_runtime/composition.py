@@ -1472,13 +1472,15 @@ def _deterministic_resource_contracts(
 def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile: str = "all",
                               health_probe=None, universal_approval_handler=None,
         teams_workflow_approval_handlers: Mapping[str, Any] | None = None,
-        native_approval_boundary=None
+        native_approval_boundary=None, aws_read_admission=None
         ) -> RuntimeHttpApplication:
     settings.validate()
     if maintenance_profile not in {"all", "ticket_worker", "auxiliary"}:
         raise ValueError("unknown maintenance profile")
     if maintenance_profile == "ticket_worker" and native_approval_boundary is not None:
         raise PermissionError("native objectives cannot be hosted in protected Ticket Core")
+    if maintenance_profile == "ticket_worker" and aws_read_admission is not None:
+        raise PermissionError("AWS read admission cannot be hosted in protected Ticket Core")
 
     if (native_approval_boundary is None and maintenance_profile != "ticket_worker"
             and settings.universal_approval_mode == "enforced"):
@@ -2296,6 +2298,11 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     )
 
     invokers = CapabilityInvokerRegistry()
+    if aws_read_admission is not None:
+        from .aws_read_activation import register_aws_read_runtime
+        register_aws_read_runtime(admission=aws_read_admission, maintenance_profile=maintenance_profile,
+            capabilities=capabilities, providers=providers, invokers=invokers,
+            authority_store=authority_store, now=now, openbao_url=settings.openbao_url)
     invokers.register(ENDPOINT_DEVICE_SEARCH, datto_invoker)
     invokers.register(ENDPOINT_DEVICE_READ, datto_invoker)
     invokers.register(ENDPOINT_ALERT_SEARCH, datto_invoker)
