@@ -50,6 +50,20 @@ _IMPERSONATED_READ_OPERATIONS = frozenset(
 )
 
 
+def verify_review_resource(payload: Mapping, constraints: Mapping[str, str], email: str) -> None:
+    """Only narrow an existing authenticated mapping. Never select a user by supplied ID."""
+    rows = payload.get("items")
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+    if (not isinstance(row, Mapping) or row.get("isActive") is not True
+            or type(row.get("id")) is not int or str(row["id"]) != constraints["parity_resource_id"]
+            or str(row.get("email") or "").strip().casefold() != email.strip().casefold()
+            or type(row.get("licenseType")) is not int or row["licenseType"] not in {1, 2, 4}
+            or payload.get("pageDetails", {}).get("nextPageUrl")
+            or ("parity_user_type" in constraints and (
+                type(row.get("userType")) is not int or str(row["userType"]) != constraints["parity_user_type"]))):
+        raise PermissionError("AUTOTASK_REVIEW_REQUESTER_MISMATCH")
+
+
 def autotask_requester_authorization_mode() -> str:
     """Return the explicit Autotask requester-authorization mode.
 
@@ -451,6 +465,7 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
         *,
         prepared: PreparedRequest,
         email: str,
+        constraints: Mapping[str, str] | None = None,
     ) -> int:
         search = json.dumps(
             {
@@ -476,6 +491,9 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
         raw_items = payload.get("items") if isinstance(payload, Mapping) else None
         if not isinstance(raw_items, list):
             raise PermissionError("AUTOTASK_REQUESTER_RESOURCE_LOOKUP_INVALID")
+
+        if constraints and "parity_resource_id" in constraints:
+            verify_review_resource(payload, constraints, email)
 
         matches: list[int] = []
         for item in raw_items:
@@ -873,10 +891,16 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
         if email is None:
             raise PermissionError("AUTOTASK_TRUSTED_PRINCIPAL_BINDING_REQUIRED")
 
-        resource_id = self._resolve_impersonation_resource_id(
-            prepared=prepared,
-            email=email,
-        )
+        constraints = request.context.principal_attributes
+        if "parity_resource_id" in constraints:
+            resource_id = self._resolve_impersonation_resource_id(
+                prepared=prepared, email=email, constraints=constraints,
+            )
+        else:
+            # Preserve the original lookup contract for existing read controls.
+            resource_id = self._resolve_impersonation_resource_id(
+                prepared=prepared, email=email,
+            )
         headers = dict(prepared.headers)
         headers["ImpersonationResourceId"] = str(resource_id)
         return PreparedRequest(

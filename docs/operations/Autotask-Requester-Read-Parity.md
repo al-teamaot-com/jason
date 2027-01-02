@@ -35,6 +35,37 @@ The first requested gap is canonical `service.ticket.time.entry.search`, which s
 
 Canonical `service.entity.describe`, `service.entity.fields.describe` and `service.entity.udf.fields.describe` expose **schema metadata only** for syntactically valid entity names. They do not extend record-query permissions. Metadata returned is associated with the API integration account and cannot be used as the technician's own `userAccessForQuery` proof. Entity paths are validated to avoid URL or query injection.
 
+## Masked comparison in a reviewed test environment
+
+The existing read tool accepts only `{"read_parity_diagnostic": true}` as its
+arguments for this review. Use the configured contract read or ticket labor
+search. The licensed Owner calls first, the second participant calls from
+their own Entra session, then the Owner repeats the call for the result.
+A missing case, client-bound user, admin identity, ambiguous mapping or
+caller-supplied selector fails closed. The participant gets no record details
+or visibility result. The existing authority audit holds a case digest and
+classification for each participant. No new accounts or grants are required.
+
+The private canary directory must contain a reviewed `read-parity.json`
+under the same custody and file checks as the existing canary intent.
+Its fields are `nonce` (32 lowercase hexadecimal characters, fresh per case),
+`issued_at` and `expires_at` (epoch seconds, at most 15 minutes apart),
+`capability`, `company_id`, `record_id`, `owner_resource_id`, `restricted_oid`,
+`restricted_resource_id` and `restricted_user_type`. Labor cases also require
+`ticket_id` and `billable_control_id`. Use null for whole-ticket denial.
+For selective visibility use a billable control and a nonbillable target on
+the same ticket, both belonging to other resources. Require a complete page
+of fewer than 20 entries. Use separate cases for the two restrictions.
+Retire the private case after the test. Keep all live values out of source.
+
+Verify each restriction independently in Autotask before testing. A contract
+restriction does not establish a labor restriction. An empty page, a local
+denial, a provider error or a missing control cannot prove field filtering.
+The comparison cannot grant permission or enable time reads. The ordinary
+labor guard still requires independent native read proof before transport.
+Never set its attestation to initiate a test. With that guard closed, the
+labor result is inconclusive and no restricted request follows.
+
 ## Production acceptance
 
 - Positive Autotask read test under a technician who is allowed to view ticket time.

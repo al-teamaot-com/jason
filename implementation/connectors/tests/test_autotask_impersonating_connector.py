@@ -459,3 +459,18 @@ def test_inactive_resource_is_not_accepted_as_requester_identity() -> None:
         connector.execute(_request())
 
     assert len(transport.requests) == 2
+
+
+def test_normal_impersonation_keeps_existing_negative_control_signature() -> None:
+    # The acceptance harness overrides the original two-keyword lookup.
+    class ControlConnector(AutotaskImpersonatingConnector):
+        def _resolve_impersonation_resource_id(self, *, prepared, email):
+            assert email == "al@example.com"
+            return 91
+
+    transport = _Transport([])
+    connector = ControlConnector(
+        secrets=_Secrets(), transport=transport, audit=_Audit(), bindings=_Bindings(),
+    )
+    connector.execute(_request())
+    assert transport.requests[-1]["headers"]["ImpersonationResourceId"] == "91"
