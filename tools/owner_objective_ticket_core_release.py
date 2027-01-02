@@ -172,6 +172,89 @@ def _hex(value, length=64):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{" + str(length) + "}", value)
 
 
+
+# Exactly one release boundary belongs to an immutable signed plan. Older
+# freeze-bound intents retain their original wire shape and digest.
+def release_boundary_valid(evidence, historical_fields):
+    normal_fields = (set(historical_fields) - {"freeze_sha256"}) | {"release_policy_sha256"}
+    return (isinstance(evidence, dict) and (
+        (set(evidence) == set(historical_fields) and _hex(evidence["freeze_sha256"]))
+        or (set(evidence) == normal_fields and _hex(evidence["release_policy_sha256"]))))
+
+
+def release_boundary_scope(evidence):
+    return ("retired-normal-release-policy-preserved" if "release_policy_sha256" in evidence
+            else "preserved-active-exact-owner-scope-exception")
+
+
+def observe_release_boundary(host):
+    from implementation.kernel.signed_owner_release_v2 import read_retired_release_policy
+    if read_retired_release_policy() is not None:
+        return {"release_policy_sha256": repair_retired_policy()}
+    return {"freeze_sha256": host._freeze()}
+
+
+def verify_release_boundary(host, evidence, *, forward=False):
+    # Recovery remains bound to the immutable retirement receipt and the
+    # absence of the legacy freeze marker. A configured emergency freeze must
+    # stop new promotion, never prevent the original signed rollback/readback.
+    from implementation.kernel.signed_owner_release_v2 import (
+        read_retired_release_policy, require_retired_release_mode)
+    from tools.scoped_backport_native_host import FREEZE
+    if forward:
+        current = observe_release_boundary(host)
+    elif "release_policy_sha256" in evidence:
+        digest = read_retired_release_policy()
+        require_retired_release_mode(FREEZE.parent, digest)
+        current = {"release_policy_sha256": digest}
+    else:
+        # Historical receipt remains in the historical mode only.
+        if read_retired_release_policy() is not None:
+            return False
+        current = {"freeze_sha256": host._freeze()}
+    return current == {
+        key: evidence[key] for key in ("freeze_sha256", "release_policy_sha256") if key in evidence
+    }
+
+
+def require_forward_release_boundary(host, plan):
+    # Only normal new plans acquire the new forward guard. Historical active
+    # freeze contracts already use the original exact retained exception.
+    if "release_policy_sha256" in plan.evidence:
+        need(verify_release_boundary(host, plan.evidence, forward=True),
+             "NORMAL_RELEASE_POLICY_FORWARD_CHANGED")
+
+
+def _verify_repaired_core_policy_source(git, original, candidate, reviewed, read_hash):
+    """Retain the actual two-feature repaired Core as the rollback identity.
+
+    The protected integration tree contains additional JSON worker changes;
+    it is not falsely presented as identical to the repaired projection.
+    """
+    from tools import owner_objective_json_registry_alignment as alignment
+    rollback = source_revision(original)
+    need(rollback == alignment.LEGACY_REPAIRED_TICKET_SOURCE,
+         "EXACT_REPAIRED_CORE_POLICY_ROLLBACK")
+    alignment._verify_legacy_ticket_source(git, rollback, reviewed)
+    # The original private overlay was independently reviewed against these
+    # two protected commits. Require both to be ancestors of the independently
+    # reviewed candidate tree; do not require a private projection merge.
+    review = json.loads(git("show", alignment.LEGACY_REPAIRED_TICKET_REVIEW + ":" +
+                            alignment.LEGACY_REPAIRED_TICKET_REVIEW_PATH))
+    for key in ("reviewed_feature_sha", "bounded_feature_sha"):
+        feature = review["reviewed_projection"][key]
+        need(_hex(feature, 40), "EXACT_PROTECTED_CORE_REPAIR_FEATURE")
+        git("merge-base", "--is-ancestor", feature, reviewed)
+    need(git("rev-parse", candidate + "^{tree}") == git("rev-parse", reviewed + "^{tree}"),
+         "EXACT_REVIEWED_POLICY_CONSUMER_TREE")
+    for path, row in review["reviewed_files"].items():
+        # These exact runtime files, not test-only files, are present in the
+        # repaired image and must still match its reviewed projection.
+        if path.startswith("implementation/autonomous_remediation/test_") or "/tests/" in path:
+            continue
+        need(read_hash(original["Id"], path) == row["after_sha256"],
+             "ACTUAL_REPAIRED_CORE_SOURCE_PARITY")
+
 @dataclass(frozen=True)
 class TicketCoreReleasePlan:
     source_sha: str
@@ -193,7 +276,7 @@ class TicketCoreReleasePlan:
                                 "temporary-global-admission-pause-drain-and-exact-restore"],
             journal_admission_effect=journal.scope_effect(self.evidence["journal_admission"]),
             canonical_work_database=str(WORK_DB), canonical_promotion_database=str(PROMOTION_DB),
-            global_freeze="preserved-active-exact-owner-scope-exception",
+            global_freeze=release_boundary_scope(self.evidence),
             rollback="restore-retained-exact-original-container-without-replaying-release",
             changes_authority=False, changes_policy_contents=False, changes_provider_credentials=False)
 
@@ -215,10 +298,16 @@ def build_plan(*, source_sha, reviewed_sha, rollback_sha, owner_policy, native_c
               "candidate_config_sha256", "environment_delta", "canonical_files", "protected_peers",
               "freeze_sha256", "policy_state", "staged_image_offer_sha256", "registry_path",
               "admin_store_parity", "owner_lock_inode", "journal_admission"}
-    need(isinstance(evidence, dict) and set(evidence) == fields, "EXACT_EVIDENCE")
+    need(release_boundary_valid(evidence, fields), "EXACT_EVIDENCE")
+    if "release_policy_sha256" in evidence:
+        # New consumer reviews use the exact protected source itself, not the
+        # distinct private repair-projection contract or an arbitrary ancestor.
+        from tools import owner_objective_json_registry_alignment as alignment
+        need(source_sha == reviewed_sha and rollback_sha == alignment.LEGACY_REPAIRED_TICKET_SOURCE,
+             "EXACT_NORMAL_POLICY_CONSUMER_SOURCE")
     need(_hex(evidence["original_id"])
          and all(_hex(evidence[key]) for key in ("original_config_sha256", "candidate_config_sha256",
-                     "freeze_sha256", "staged_image_offer_sha256"))
+                     "staged_image_offer_sha256"))
          and all(isinstance(evidence[key], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", evidence[key])
                  for key in ("original_image", "candidate_image"))
          and evidence["original_image"] != evidence["candidate_image"], "EXACT_IMAGES_AND_CONFIG")
@@ -273,7 +362,9 @@ def profile(plan):
     impact = ("Replace " + CONTAINER + " from " + e["original_image"] + " to " + e["candidate_image"]
         + ". Add fixed RO mount " + str(PUBLIC) + "; registry " + e["registry_path"]
         + ". Preserve work/promotion stores and provider authority/credentials. "
-        "Exact Owner exception; global freeze stays active. Pause ALL new governed requests; "
+        + ("Exact Owner approval; normal release policy remains unchanged. " if "release_policy_sha256" in e
+           else "Exact Owner exception; global freeze stays active. ")
+        + "Pause ALL new governed requests; "
         "drain work/outcomes and a fresh denied scan (300s each). Restore exact prior admission "
         "before the fresh lock-owning child scan/policy/hold verification. Rollback pauses/drains again, "
         "restores the retained original and prior admission. No provider replay.")
@@ -395,6 +486,36 @@ def policy_state(raw):
                 selection_count=len(rows))
 
 
+def verify_policy_consumer_holds(raw, proof):
+    """Prove the loaded child enforces the exact reviewed static holds.
+
+    Additional dynamic holds are retained; malformed, missing or conflicting
+    static ticket/company pairs are never considered ready.
+    """
+    expected = {}
+    for row in json.loads(raw)["entries"]:
+        ctx = row["selector_context"]
+        need(isinstance(ctx, dict), "EXACT_POLICY_CONSUMER_HOLD")
+        if "legacy_ticket_hold" not in ctx:
+            continue
+        need(ctx["legacy_ticket_hold"] == "true" and ctx.get("target_type") == "ticket",
+             "EXACT_POLICY_CONSUMER_HOLD")
+        ids = (row["target_id"], row["client_id"])
+        need(all(isinstance(v, str) and re.fullmatch(r"[1-9][0-9]{0,18}", v) for v in ids),
+             "EXACT_POLICY_CONSUMER_HOLD")
+        target, client = map(int, ids)
+        need(expected.get(target, client) == client, "EXACT_POLICY_CONSUMER_HOLD")
+        expected[target] = client
+    holds = proof.get("ticket_holds")
+    need(isinstance(holds, list) and all(isinstance(row, list) and len(row) == 2
+            and all(type(v) is int and v > 0 for v in row) for row in holds)
+         and holds == sorted(holds) and len({row[0] for row in holds}) == len(holds)
+         and proof.get("held_ticket_count") == len(holds)
+         and proof.get("ticket_holds_sha256") == _hash(holds)
+         and all(dict(holds).get(target) == client for target, client in expected.items()),
+         "ACTUAL_POLICY_CONSUMER_HOLDS")
+
+
 class TicketCoreReleaseHost:
     """Fixed host ports behind the independently selected Root action closure."""
 
@@ -498,11 +619,15 @@ class TicketCoreReleaseHost:
         need(rows["runtime"] == rows["mcp"], "ACTUAL_ADMIN_STORES_DIFFER")
         return rows
 
-    def _candidate(self):
+    def _candidate(self, boundary=None):
         from tools import scoped_backport_coordinated_host as existing
         offer = existing.active_staged_offer()
         need(isinstance(offer, dict), "EXISTING_ROOT_STAGED_RUNTIME_IMAGE_REQUIRED")
         manifest = offer["manifest"]
+        if boundary is not None and "release_policy_sha256" in boundary:
+            need(manifest.get("schema_version") == "3.0"
+                 and manifest.get("release_policy_sha256") == boundary["release_policy_sha256"],
+                 "EXACT_STAGED_NORMAL_RELEASE_POLICY")
         targets = [target for target in manifest["targets"] if target["name"] == "jason-runtime"]
         need(len(targets) == 1, "EXACT_EXISTING_RUNTIME_IMAGE_ARTIFACT")
         target = targets[0]
@@ -534,7 +659,17 @@ class TicketCoreReleaseHost:
         for file, digest in loop["files_sha256"].items():
             raw = install.git("show", rollback + ":implementation/runtime_service/src/jason_runtime/" + file)
             need(sha256(raw).hexdigest() == digest, "ACTUAL_ORIGINAL_SOURCE_PARITY")
-        image, offer_hash = self._candidate()
+        boundary = observe_release_boundary(self)
+        if "release_policy_sha256" in boundary:
+            def installed_hash(container_id, path):
+                full = "/app/" + path
+                raw = self._docker("exec", "--user", "1000:1000", container_id,
+                                   "sha256sum", full, timeout=15).decode().split()
+                need(len(raw) == 2 and raw[1] == full and _hex(raw[0]), "EXACT_REPAIRED_FILE_HASH")
+                return raw[0]
+            _verify_repaired_core_policy_source(install.git, original, self.candidate,
+                                                self.reviewed, installed_hash)
+        image, offer_hash = self._candidate(boundary)
         admin = self._admin_parity()
         registry = admin["runtime"]["registry_path"]
         delta = {POLICY_ENV: str(POLICY), REGISTRY_ENV: registry}
@@ -545,7 +680,7 @@ class TicketCoreReleaseHost:
             original_config_sha256=config_fingerprint(original),
             candidate_config_sha256=config_fingerprint(original, env_delta=delta, with_public=True),
             environment_delta=delta, canonical_files=self._files(registry), protected_peers=self._peers(),
-            freeze_sha256=self._freeze(), policy_state=policy_state(install.read(POLICY, 0, 0o444, maximum=131072)),
+            **boundary, policy_state=policy_state(install.read(POLICY, 0, 0o444, maximum=131072)),
             staged_image_offer_sha256=offer_hash, registry_path=registry, admin_store_parity=admin,
             owner_lock_inode=owner["lock_inode"], journal_admission=journal.inspect_before())
         plan = build_plan(source_sha=self.candidate, reviewed_sha=self.reviewed, rollback_sha=rollback,
@@ -588,7 +723,7 @@ class TicketCoreReleaseHost:
         need(self._held, "SHARED_RELEASE_LOCK_REQUIRED")
         actual = a.document(install.read(self._path(plan, "intent"), 0, 0o400, maximum=2_000_000), 2_000_000)
         need(restore_intent(actual) == (plan, reference), "EXACT_RETAINED_CLAIM")
-        need(self._freeze() == plan.evidence["freeze_sha256"], "GLOBAL_FREEZE_CHANGED")
+        need(verify_release_boundary(self, plan.evidence), "GLOBAL_FREEZE_CHANGED")
         need(self._files(plan.evidence["registry_path"]) == plan.evidence["canonical_files"],
              "CANONICAL_DATABASE_REPLACED")
         need(self._peers() == plan.evidence["protected_peers"], "PROTECTED_PEER_CHANGED")
@@ -685,7 +820,11 @@ class TicketCoreReleaseHost:
         return proof
 
     def _prepare_clone_start(self, plan, reference):
+        if type(plan) is TicketCoreReleasePlan:
+            require_forward_release_boundary(self, plan)
         fence = self._drain_ticket_core(plan, reference)
+        if type(plan) is TicketCoreReleasePlan:
+            require_forward_release_boundary(self, plan)
         need(fence["ticket_owner"]["container_id"] == plan.evidence["original_id"], "ORIGINAL_CLONE_FENCE")
         self._retain_start_intent(plan, reference, "clone-start", fence)
 
@@ -703,7 +842,16 @@ class TicketCoreReleaseHost:
              and config_fingerprint(row) == plan.evidence["candidate_config_sha256"]
              and row["Config"]["Labels"].get("com.teamaot.jason.release-scope") == plan.digest,
              "EXACT_CANDIDATE_BEFORE_ADMISSION")
-        self._journal(plan, reference).resume()
+        barrier = self._journal(plan, reference)
+        if type(plan) is TicketCoreReleasePlan and "release_policy_sha256" in plan.evidence:
+            # Readback of an already restored candidate is not a fresh release.
+            try:
+                barrier.assert_restored()
+            except PermissionError:
+                require_forward_release_boundary(self, plan)
+            else:
+                return
+        barrier.resume()
 
     def _original_admission(self, plan, reference):
         self._retained(plan, reference)
@@ -716,6 +864,7 @@ class TicketCoreReleaseHost:
 
     def deploy(self, plan, reference):
         self._retained(plan, reference)
+        require_forward_release_boundary(self, plan)
         need(self.guard.host_mutation_quiescent(), "PROTECTED_RELEASE_BREAKER")
         original = self._container()
         need(original["Id"] == plan.evidence["original_id"]
@@ -797,6 +946,10 @@ class TicketCoreReleaseHost:
              and proof.get("selection_count") == plan.evidence["policy_state"]["selection_count"]
              and owner["lock_inode"] == plan.evidence["owner_lock_inode"]
              and owner["container_id"] == row["Id"], "ACTUAL_CHILD_POLICY_CONSUMPTION")
+        if "release_policy_sha256" in plan.evidence:
+            raw = install.read(POLICY, 0, 0o444, maximum=131072)
+            need(policy_state(raw) == plan.evidence["policy_state"], "REVIEWED_POLICY_CHANGED")
+            verify_policy_consumer_holds(raw, proof)
         self._journal(plan, reference).assert_restored()
         self._verified_child = dict(container_id=row["Id"], image_id=row["Image"],
                                     child_readback=proof, exclusive_owner=owner)
@@ -894,7 +1047,7 @@ class TicketCoreReleaseHost:
 
 def review_release(candidate, reviewed, rollback):
     from implementation.kernel.signed_owner_release_v2 import read_retired_release_policy
-    if read_retired_release_policy() is not None:
+    if read_retired_release_policy() is not None and candidate != reviewed:
         return repair_review_release(candidate, reviewed, rollback)
     host = TicketCoreReleaseHost(candidate, reviewed)
     plan = host.inspect()
@@ -927,7 +1080,7 @@ def exact_before_scope(scope, *, handoff_absent=True):
         and config_fingerprint(original) == plan.evidence["original_config_sha256"]
         and host._optional_container(host.rollback_name(plan)) is None
         and host._files(plan.evidence["registry_path"]) == plan.evidence["canonical_files"]
-        and host._freeze() == plan.evidence["freeze_sha256"]
+        and verify_release_boundary(host, plan.evidence, forward=True)
         and host._peers() == plan.evidence["protected_peers"]
         and policy_state(install.read(POLICY, 0, 0o444, maximum=131072)) == plan.evidence["policy_state"])
 

@@ -336,3 +336,87 @@ def test_real_original_process_and_canonical_inode_remain_required_for_legacy_pr
         assert proof["establishes_registry_consumption"] is False
     finally:
         child.communicate(b"x", timeout=10)
+
+# The immutable repair branch was never merged, so the isolated protected-main
+# shallow fixture exposes remotely verified ancestry and the identical composition
+# blob through the Git port. The protected review bytes remain real.
+def repaired_ports(c, monkeypatch, source_probe, old_source, *, fault=None):
+    revision = m.LEGACY_REPAIRED_TICKET_SOURCE
+    c.host.candidate = "b2d01815228535911069f39a08b63141afa9339e"
+    row = c.containers[m.ticket.CONTAINER]
+    env = m.ticket.environment(row)
+    env["JASON_SOURCE_REVISION"] = revision
+    row["Config"]["Env"] = [key + "=" + value for key, value in env.items()]
+    review_path = m.LEGACY_REPAIRED_TICKET_REVIEW + ":" + m.LEGACY_REPAIRED_TICKET_REVIEW_PATH
+    calls, probes = [], []
+    def git(*args):
+        calls.append(args)
+        if args == ("merge-base", "--is-ancestor", m.LEGACY_TICKET_SOURCE, revision):
+            if fault == "projection_lineage":
+                raise subprocess.CalledProcessError(1, ["git", *args])
+            return b""
+        if args == ("show", revision + ":" + m.LEGACY_TICKET_MODULE):
+            return b"unreviewed composition" if fault == "projection_hash" else old_source
+        if args == ("merge-base", "--is-ancestor", m.LEGACY_REPAIRED_TICKET_REVIEW, c.host.candidate):
+            if fault == "review_lineage":
+                raise subprocess.CalledProcessError(1, ["git", *args])
+            return b""
+        if args == ("merge-base", "--is-ancestor", m.LEGACY_TICKET_SOURCE, c.host.candidate):
+            if fault == "main_lineage":
+                raise subprocess.CalledProcessError(1, ["git", *args])
+            return b""
+        result = subprocess.check_output(["git", "-C", str(ROOT), *args], timeout=20)
+        if args == ("show", review_path) and fault == "review_hash":
+            return result + b" "
+        return result
+    monkeypatch.setattr(m.install, "git", git)
+    def docker(*args, **kwargs):
+        assert args == ("exec", "--user", "1000:1000", "-e", m.REGISTRY_ENV + "=" +
+                        str(m.DESTINATION), row["Id"], "python", "-B", "-c",
+                        m._LEGACY_TICKET_SETTINGS_PROGRAM, m.ticket.CONTAINER)
+        probes.append(args)
+        return source_probe(revision=revision, raw=old_source+b"\n# changed" if fault == "installed_hash" else None)
+    c.host._docker = docker
+    return calls, probes
+
+
+def test_exact_repaired_core_is_verified_only_as_legacy_nonconsumer(legacy_case, monkeypatch, source_probe, old_source):
+    c = legacy_case
+    calls, probes = repaired_ports(c, monkeypatch, source_probe, old_source)
+    proof = c.host._configuration_contract(m.ticket.CONTAINER)
+    assert proof == m._legacy_ticket_contract(m.LEGACY_REPAIRED_TICKET_SOURCE)
+    assert not proof["establishes_registry_consumption"] and proof["parsed_fixed_destination"] is None
+    assert len(calls) == 5 and len(probes) == 1
+    args = deepcopy(c.args)
+    args.update(source_sha=c.host.candidate, reviewed_sha=c.host.candidate)
+    row = c.containers[m.ticket.CONTAINER]
+    args["evidence"]["consumers"][m.ticket.CONTAINER].update(
+        source_revision=m.LEGACY_REPAIRED_TICKET_SOURCE,
+        before_config_sha256=m.ticket.config_fingerprint(row),
+        after_config_sha256=m.ticket.config_fingerprint(row, env_delta={m.REGISTRY_ENV: str(c.destination)}),
+        configuration_contract=proof)
+    args["evidence"]["journal_admission"]["producer_before"][m.ticket.CONTAINER]["configuration_sha256"] = m.ticket.config_fingerprint(row)
+    plan = m.build_plan(**args)
+    assert plan.scope()["registry_nonconsumers"] == [m.ticket.CONTAINER]
+
+
+@pytest.mark.parametrize("fault", ["main_lineage", "projection_lineage", "projection_hash", "review_lineage", "review_hash", "installed_hash"])
+def test_repaired_core_requires_exact_review_source_and_installed_bytes(legacy_case, monkeypatch, source_probe, old_source, fault):
+    c = legacy_case
+    _, probes = repaired_ports(c, monkeypatch, source_probe, old_source, fault=fault)
+    with pytest.raises((PermissionError, subprocess.CalledProcessError)):
+        c.host._configuration_contract(m.ticket.CONTAINER)
+    assert len(probes) == (1 if fault == "installed_hash" else 0)
+
+
+def test_repaired_contract_rejects_unreviewed_source_and_claims_of_readiness():
+    contract = m._legacy_ticket_contract(m.LEGACY_REPAIRED_TICKET_SOURCE)
+    row = dict(source_revision=m.LEGACY_REPAIRED_TICKET_SOURCE, configuration_contract=contract)
+    assert m._configuration_contract_valid(m.ticket.CONTAINER, row)
+    assert not m._configuration_contract_valid("jason-runtime", row)
+    assert not m._configuration_contract_valid(m.ticket.CONTAINER, dict(row, source_revision="e"*40))
+    assert not m._configuration_contract_valid(m.ticket.CONTAINER, dict(row, configuration_contract={
+        "registry_setting": m.REGISTRY_ENV, "parsed_fixed_destination": str(m.DESTINATION),
+        "application_composed": False}))
+    with pytest.raises(PermissionError, match="EXACT_REVIEWED_LEGACY_SOURCE"):
+        m._legacy_ticket_contract("e"*40)

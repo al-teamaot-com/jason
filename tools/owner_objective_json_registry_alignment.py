@@ -43,9 +43,15 @@ PEERS = ("jason-teams-gateway", "jason-pmv4-shadow-gateway", "openbao")
 DATA_UID = 1000
 MAX_DATABASE_BYTES = 256 * 1024 * 1024
 FAMILY = ("", "-wal", "-shm", "-journal")
-# One reviewed legacy settings contract, verified against the installed bytes.
-# This pin constrains compatibility; it grants no execution or consumer readiness.
+# Exact reviewed legacy settings contracts, verified against installed bytes.
+# The independently deployed four-file Core repair leaves composition.py unchanged.
+# Neither pin grants execution or establishes registry consumer readiness.
 LEGACY_TICKET_SOURCE = "13917410bb0ea1d5d37a314b3a3f131d416bf154"
+LEGACY_REPAIRED_TICKET_SOURCE = "1ac4868799804c0f42183832768742141899a6cc"
+LEGACY_REPAIRED_TICKET_REVIEW = "f51bb72799fdc0a7162a62e696689eed85ad2aca"
+LEGACY_REPAIRED_TICKET_REVIEW_PATH = "config/ticket-core-code-repair-v2-review.json"
+LEGACY_REPAIRED_TICKET_REVIEW_SHA256 = "45d2e9230dd98b9677334cd90c0494b8aaa9ee54649fcfafbf803ee5a4a2bbe0"
+LEGACY_TICKET_SOURCES = frozenset((LEGACY_TICKET_SOURCE, LEGACY_REPAIRED_TICKET_SOURCE))
 LEGACY_TICKET_MODULE = "implementation/runtime_service/src/jason_runtime/composition.py"
 LEGACY_TICKET_MODULE_SHA256 = "12f837359df38d17788dea195efbb1790a6727abd40e8e4d22a6c240cbf2d5ff"
 LEGACY_TICKET_MODE = "legacy-ticket-core-registry-nonconsumer"
@@ -56,10 +62,11 @@ def need(value, code):
         raise PermissionError("JSON_REGISTRY_ALIGNMENT_" + code)
 
 
-def _legacy_ticket_contract():
+def _legacy_ticket_contract(revision=LEGACY_TICKET_SOURCE):
+    need(revision in LEGACY_TICKET_SOURCES, "EXACT_REVIEWED_LEGACY_SOURCE")
     return dict(registry_setting=REGISTRY_ENV, configured_fixed_destination=str(DESTINATION),
         parsed_fixed_destination=None, consumer_mode=LEGACY_TICKET_MODE,
-        source_revision=LEGACY_TICKET_SOURCE, module_path="/app/" + LEGACY_TICKET_MODULE,
+        source_revision=revision, module_path="/app/" + LEGACY_TICKET_MODULE,
         module_sha256=LEGACY_TICKET_MODULE_SHA256, has_registry_field=False,
         references_registry_setting=False, application_composed=False,
         establishes_registry_consumption=False)
@@ -69,9 +76,33 @@ def _configuration_contract_valid(name, row):
     normal = dict(registry_setting=REGISTRY_ENV, parsed_fixed_destination=str(DESTINATION),
                   application_composed=False)
     contract = row["configuration_contract"]
-    if name == ticket.CONTAINER and row["source_revision"] == LEGACY_TICKET_SOURCE:
-        return contract == _legacy_ticket_contract()
+    if name == ticket.CONTAINER and row["source_revision"] in LEGACY_TICKET_SOURCES:
+        return contract == _legacy_ticket_contract(row["source_revision"])
     return contract == normal
+
+
+def _verify_legacy_ticket_source(git, revision, candidate):
+    """Verify only immutable legacy and reviewed repair settings sources."""
+    need(revision in LEGACY_TICKET_SOURCES, "EXACT_REVIEWED_LEGACY_SOURCE")
+    # Preserve the original trusted lineage to the admitted protected candidate.
+    git("merge-base", "--is-ancestor", LEGACY_TICKET_SOURCE, candidate)
+    if revision == LEGACY_REPAIRED_TICKET_SOURCE:
+        # The exact repair projection was intentionally not merged. Bind it
+        # to its immutable protected review, not a generic equivalent tree.
+        git("merge-base", "--is-ancestor", LEGACY_REPAIRED_TICKET_REVIEW, candidate)
+        review = git("show", LEGACY_REPAIRED_TICKET_REVIEW + ":" +
+                     LEGACY_REPAIRED_TICKET_REVIEW_PATH)
+        need(sha256(review).hexdigest() == LEGACY_REPAIRED_TICKET_REVIEW_SHA256,
+             "EXACT_PROTECTED_LEGACY_REPAIR_REVIEW")
+        reviewed = json.loads(review)
+        need(reviewed["candidate_sha"] == revision
+             and reviewed["rollback_sha"] == LEGACY_TICKET_SOURCE
+             and reviewed["production_authority"] is False,
+             "EXACT_PROTECTED_LEGACY_REPAIR_REVIEW")
+        git("merge-base", "--is-ancestor", LEGACY_TICKET_SOURCE, revision)
+    source = git("show", revision + ":" + LEGACY_TICKET_MODULE)
+    need(sha256(source).hexdigest() == LEGACY_TICKET_MODULE_SHA256,
+         "EXACT_REVIEWED_LEGACY_SETTINGS_SOURCE")
 
 
 def _hash(value):
@@ -490,7 +521,7 @@ class RegistryAlignmentPlan:
                 "rollback-preserving-latest-canonical-writes-and-original-file-inode",
                 "remove-only-owned-created-destination-after-verified-restoration"],
             rollback="latest-canonical-destination-to-original-never-stale-before-image",
-            global_freeze="preserved-active-exact-owner-scope-exception",
+            global_freeze=ticket.release_boundary_scope(self.evidence),
             changes_policy_contents=False, changes_authority=False,
             changes_provider_credentials=False, establishes_worker_policy_readiness=False)
 
@@ -511,7 +542,7 @@ def build_plan(*, source_sha, reviewed_sha, rollback_sha, owner_policy, native_c
     required = {"source_registry", "destination_directory", "destination_absent", "consumers",
                 "canonical_files", "protected_peers", "protected_files", "freeze_sha256",
                 "owner_lock_inode", "journal_admission", "boundary_sha256", "root_ledger_device"}
-    need(isinstance(evidence, dict) and set(evidence) == required, "EXACT_ALIGNMENT_EVIDENCE")
+    need(ticket.release_boundary_valid(evidence, required), "EXACT_ALIGNMENT_EVIDENCE")
     _database_shape(evidence["source_registry"])
     directory = evidence["destination_directory"]
     need(isinstance(directory, dict) and set(directory) == {"device", "inode", "uid", "gid", "mode"}
@@ -549,7 +580,7 @@ def build_plan(*, source_sha, reviewed_sha, rollback_sha, owner_policy, native_c
              and _hex(item["container_id"]) and _hex(item["config_sha256"])
              and re.fullmatch(r"sha256:[0-9a-f]{64}", item["image_id"]), "PROTECTED_PEER_IDENTITY")
     need(evidence["protected_files"] and all(_hex(value) for value in evidence["protected_files"].values())
-         and _hex(evidence["freeze_sha256"]) and _hex(evidence["boundary_sha256"])
+         and _hex(evidence["boundary_sha256"])
          and type(evidence["owner_lock_inode"]) is int and evidence["owner_lock_inode"] > 0,
          "CURRENT_INDEPENDENT_BOUNDARY")
     from tools.owner_objective_journal_admission import scope_effect
@@ -574,7 +605,7 @@ def profile(plan):
     logical = plan.evidence["source_registry"]["logical"]
     count = logical["tables"]["json_playbooks"]["row_count"]
     legacy = plan.scope()["registry_nonconsumers"]
-    compatibility = ("Ticket Core " + LEGACY_TICKET_SOURCE
+    compatibility = ("Ticket Core " + plan.evidence["consumers"][ticket.CONTAINER]["source_revision"]
         + " stays a registry nonconsumer until its separate reviewed image release. "
         if legacy else "Verify the Ticket Core settings parser. ")
     impact = ("Preserve all " + str(count) + " versions, " + str(len(logical["tables"]))
@@ -583,7 +614,8 @@ def profile(plan):
         "stop all three consumers. Clone same images; change only JASON_JSON_PLAYBOOK_DB and audit labels. "
         "Resume admission; verify actual env/mount/inode/data and Runtime/MCP parsers. " + compatibility
         + "Rollback carries every later canonical write to the original inode before restoring originals and removing "
-        "the owned destination. Global freeze stays active.")
+        "the owned destination. " + ("Normal release policy stays unchanged." if "release_policy_sha256" in plan.evidence
+                                     else "Global freeze stays active."))
     return ReviewedNativeProfile(COMPONENT, a.document(plan.native_config)["policy_digest"],
         "Preserve and align the shared JSON playbook registry", impact,
         "No empty replacement registry, provider effect, new grant, policy publication, image upgrade, broad mount, "
@@ -937,15 +969,12 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
     def _configuration_contract(self, name, *, row=None):
         row = self._container(name) if row is None else row
         before = _consumer_process_identity(name, row)
-        legacy = name == ticket.CONTAINER and before["source_revision"] == LEGACY_TICKET_SOURCE
+        legacy = name == ticket.CONTAINER and before["source_revision"] in LEGACY_TICKET_SOURCES
         if legacy:
             # The candidate has already passed the existing protected-source
-            # admission. The recognized legacy source must be its ancestor, and
-            # the observed installed module must match those exact source bytes.
-            install.git("merge-base", "--is-ancestor", LEGACY_TICKET_SOURCE, self.candidate)
-            source = install.git("show", LEGACY_TICKET_SOURCE + ":" + LEGACY_TICKET_MODULE)
-            need(sha256(source).hexdigest() == LEGACY_TICKET_MODULE_SHA256,
-                 "EXACT_REVIEWED_LEGACY_SETTINGS_SOURCE")
+            # admission. Exact source and review proof precede the stdlib
+            # observation of the installed bytes.
+            _verify_legacy_ticket_source(install.git, before["source_revision"], self.candidate)
         program = _LEGACY_TICKET_SETTINGS_PROGRAM if legacy else _SETTINGS_PROGRAM
         raw = self._docker("exec", "--user", "1000:1000", "-e", REGISTRY_ENV + "=" + str(DESTINATION),
             before["container_id"], "python", "-B", "-c", program, name, timeout=20)
@@ -996,7 +1025,7 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
             destination_directory=_directory(DESTINATION.parent),
             destination_absent=all(not os.path.lexists(Path(str(DESTINATION) + suffix)) for suffix in FAMILY),
             consumers=consumers, canonical_files=self._canonical(), protected_peers=self._peers(),
-            protected_files=self._protected(), freeze_sha256=self._freeze(),
+            protected_files=self._protected(), **ticket.observe_release_boundary(self),
             owner_lock_inode=owner["lock_inode"], journal_admission=inspect_before(),
             boundary_sha256=_hash(pins), root_ledger_device=p.LEDGER.stat().st_dev)
         plan = build_plan(source_sha=self.candidate, reviewed_sha=self.reviewed,
@@ -1031,7 +1060,7 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
         need(type(self._decision) is SignedRegistryAlignmentDecision
              and self._decision.retained(plan)[0] == reference, "ORIGINAL_SIGNED_CLAIM_REVALIDATION")
         need(_hash(pins) == plan.evidence["boundary_sha256"], "INDEPENDENT_ADMISSION_CHANGED")
-        need(self._freeze() == plan.evidence["freeze_sha256"]
+        need(ticket.verify_release_boundary(self, plan.evidence)
              and self._canonical() == plan.evidence["canonical_files"]
              and self._peers() == plan.evidence["protected_peers"]
              and self._protected() == plan.evidence["protected_files"], "PROTECTED_STATE_CHANGED")
@@ -1171,8 +1200,10 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
              and intent["configuration_sha256"] == saved["after_config_sha256"], "EXACT_REPLACEMENT_START_INTENT")
         return old["fence"]
 
-    def _drain_and_stop(self, plan, reference):
+    def _drain_and_stop(self, plan, reference, *, forward=False):
         self._retained(plan, reference)
+        if forward:
+            ticket.require_forward_release_boundary(self, plan)
         self._phase(plan, reference, "pause-intent", consumers=list(CONSUMERS))
         barrier = self._barrier_for(plan, reference)
         barrier.arm_and_drain()
@@ -1207,6 +1238,8 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
         # fence and its exact stop. The shared barrier remains owned throughout.
         for name in (ticket.CONTAINER, "jason-runtime", "jason-mcp-pilot"):
             self._retained(plan, reference)
+            if forward:
+                ticket.require_forward_release_boundary(self, plan)
             row = self._current(plan, name)
             if row is not None and row["State"]["Running"]:
                 self._docker("stop", "--time", "30", row["Id"], timeout=90)
@@ -1215,6 +1248,7 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
 
     def _prepare_database(self, plan, reference):
         self._retained(plan, reference)
+        ticket.require_forward_release_boundary(self, plan)
         self._all_stopped(plan)
         current = self._data("source-evidence")
         expected = plan.evidence["source_registry"]
@@ -1229,6 +1263,7 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
         self._phase(plan, reference, "database-prepared", source=current, snapshot=snapshot)
         self._retained(plan, reference)
         self._all_stopped(plan)
+        ticket.require_forward_release_boundary(self, plan)
         published = self._data("publish", snapshot, working=True)
         need(published["logical"] == current["logical"], "PUBLICATION_LOST_DATA")
         self._phase(plan, reference, "database-published", evidence=published)
@@ -1244,6 +1279,7 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
 
     def _clone_one(self, plan, reference, name):
         self._retained(plan, reference)
+        ticket.require_forward_release_boundary(self, plan)
         row = self._current(plan, name)
         need(row is not None and not row["State"]["Running"], "EXACT_PAUSED_SOURCE_FOR_CLONE")
         self._original(plan, name, row)
@@ -1256,11 +1292,13 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
 
         def before_stop():
             self._retained(plan, reference)
+            ticket.require_forward_release_boundary(self, plan)
             self._original(plan, name, self._container(name))
             need(not self._container(name)["State"]["Running"], "PRESERVE_PAUSED_SOURCE")
 
         def after_start():
             self._retained(plan, reference)
+            ticket.require_forward_release_boundary(self, plan)
             self._candidate(plan, name, self._container(name))
             original = self._original(plan, name, self._container(self.rollback_name(plan, name)))
             need(not original["State"]["Running"], "ORIGINAL_RESTARTED_DURING_GROUP_CUTOVER")
@@ -1282,17 +1320,19 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
 
     def align(self, plan, reference):
         self._retained(plan, reference)
+        ticket.require_forward_release_boundary(self, plan)
         need(self.guard.host_mutation_quiescent(), "PROTECTED_RELEASE_BREAKER")
         self._phase(plan, reference, "consumer-labels",
             labels={name: self._original(plan, name, self._container(name))["Config"].get("Labels") or {}
                     for name in CONSUMERS})
-        self._drain_and_stop(plan, reference)
+        self._drain_and_stop(plan, reference, forward=True)
         self._prepare_database(plan, reference)
         for name in CONSUMERS:
             self._clone_one(plan, reference, name)
         self._retained(plan, reference)
         for name in CONSUMERS:
             self._candidate(plan, name, self._container(name))
+        ticket.require_forward_release_boundary(self, plan)
         self._barrier_for(plan, reference).resume()
 
     def _process_proof(self, name, row, path, *, original=False):

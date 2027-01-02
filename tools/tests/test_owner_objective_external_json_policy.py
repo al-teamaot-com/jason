@@ -162,7 +162,7 @@ class PrivateHost:
         self._path(self.plan, "intent").write_bytes(p.canonical(row))
         self.events.append("intent")
 
-    def arm_and_drain(self, plan, reference):
+    def arm_and_drain(self, plan, reference, *, forward=False):
         self.guard()
         self.events.append("arm-and-drain")
         self.armed = True
@@ -174,7 +174,7 @@ class PrivateHost:
         assert self.armed
         self.events.append("local-fence-and-current-claims")
 
-    def pause_consumers(self, plan, reference):
+    def pause_consumers(self, plan, reference, *, forward=False):
         self.guard()
         assert self.armed
         self.events.append("stop-same-three")
@@ -200,13 +200,13 @@ class PrivateHost:
     def applied_retained(self, plan, reference):
         return (self.root/"applied").exists()
 
-    def resume_consumers(self, plan, reference):
+    def resume_consumers(self, plan, reference, *, forward=False):
         self.guard()
         assert self.armed
         self.paused, self.restarted = False, True
         self.events.append("start-same-three")
 
-    def restore_admission(self, plan, reference):
+    def restore_admission(self, plan, reference, *, forward=False):
         self.guard()
         self.armed = False
         self.events.append("restore-admission")
@@ -599,13 +599,19 @@ class ActualRestartHost(e.ExternalJsonSelectionHost):
 
 
 @pytest.fixture
-def actual_restart(case, tmp_path, monkeypatch):
+def actual_restart(case, tmp_path, monkeypatch, request):
     from datetime import datetime
     from tools import owner_objective_journal_admission as barrier
     from test_owner_objective_journal_admission import PrivateJournal
     native = PrivateJournal(tmp_path/"private-journal")
     monkeypatch.setattr(barrier, "_JournalHost", lambda: native)
     args = plan_args()
+    retired = None
+    if getattr(request, "param", False):
+        from test_owner_objective_ticket_core_release import private_retired_boundary
+        retired = private_retired_boundary(monkeypatch, tmp_path)
+        args["evidence"]["release_policy_sha256"] = "d"*64
+        args["evidence"].pop("freeze_sha256")
     args["evidence"]["journal_admission"] = barrier.inspect_before()
     rows = {}
     for i, name in enumerate(e.CONSUMERS):
@@ -661,7 +667,7 @@ def actual_restart(case, tmp_path, monkeypatch):
             boot_id="fixture-boot", container_started_at=state["StartedAt"])
     native.ticket_owner = ticket_owner
     yield SimpleNamespace(host=host, native=native, plan=plan, decision=decision, clock=clock,
-                          reference=host._own_reference, policy=files[e.POLICY], ledger=ledger)
+                          reference=host._own_reference, policy=files[e.POLICY], ledger=ledger, retired=retired)
     native.close()
 
 
@@ -1084,3 +1090,39 @@ def test_admin_policy_default_does_not_relax_other_fixed_store_settings(key):
     host._container = lambda name: deepcopy(row)
     with pytest.raises(PermissionError, match="ALIGNED_ACTUAL_CONSUMERS"):
         host._consumer("jason-runtime")
+
+
+@pytest.mark.parametrize("actual_restart", [True], indirect=True)
+def test_retired_publication_retains_disabled_first_hold_and_original_rollback(actual_restart, monkeypatch):
+    c = actual_restart
+    assert c.plan.scope()["global_freeze"] == "retired-normal-release-policy-preserved"
+    assert c.plan.evidence["release_policy_sha256"] == "d"*64
+    assert "freeze_sha256" not in c.plan.evidence
+    after = json.loads(c.plan.after)
+    assert len(after["entries"]) == 1 and after["entries"][0]["enabled"] is False
+    assert after["entries"][0]["selector_context"]["legacy_ticket_hold"] == "true"
+    with c.host.lock():
+        h, plan, ref = prepare_actual_pause(c)
+        assert e.restore_intent(e.retained_intent(plan, ref)) == (plan, ref)
+        assert c.policy.read_bytes() == plan.after
+        h.fail_next_start = "dies"
+        with pytest.raises((TimeoutError, PermissionError)):
+            h.resume_consumers(plan, ref)
+        # New unrelated policy hash must stop recovery, not waive the check.
+        original_events = list(h.events)
+        c.retired["digest"] = "e"*64
+        with pytest.raises(PermissionError, match="PROTECTED_BASELINE_CHANGED"):
+            h.arm_and_drain(plan, ref)
+        assert h.events == original_events and c.policy.read_bytes() == plan.after
+        c.retired["digest"] = "d"*64
+        c.retired["frozen"] = True
+        with pytest.raises(PermissionError, match="CONFIGURED_FREEZE_ACTIVE"):
+            h.resume_consumers(plan, ref, forward=True)
+        assert h.events == original_events
+        h.arm_and_drain(plan, ref)
+        h.pause_consumers(plan, ref)
+        h.restore_policy(plan, ref)
+        h.resume_consumers(plan, ref)
+        h.restore_admission(plan, ref)
+        assert c.policy.read_bytes() == plan.before
+        assert c.native.load(plan.digest)["phase"] == "resumed"
