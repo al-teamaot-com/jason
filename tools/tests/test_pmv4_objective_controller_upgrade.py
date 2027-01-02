@@ -43,7 +43,7 @@ def controller(tmp_path, monkeypatch, request):
         scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha=binding.FINANCE_REVIEWED,
                      prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
     else:
-        if selection in ("dependency_closure", "historical_closure"):
+        if selection in ("dependency_closure", "historical_closure", "native_closure"):
             from test_controller_dependency_closure import dependency_plan
             plan = dependency_plan()
         else:
@@ -56,14 +56,19 @@ def controller(tmp_path, monkeypatch, request):
         manifest = {"release_id": "release-" + "a"*16}
         scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha="d"*40,
                      prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
-        if selection == "historical_closure":
+        if selection in ("historical_closure", "native_closure"):
             manifest["release_policy_sha256"] = scope["release_policy_sha256"]
             offer = {"manifest": manifest, "review_source_sha": "c"*40}
             observed = dict(release_id="release-"+"9"*16, components={})
+            from tools import owner_objective_root_worker as worker
+            if selection == "historical_closure":
+                monkeypatch.setattr(worker, "_HISTORY_LIVE", digest(observed))
             snapshots = dict(peers="unchanged")
             baseline = dict(prior_release_id=observed["release_id"], offer_sha256=digest(offer),
                 receipt_sha256="2"*64, readback_sha256=digest(observed),
                 administrator_history_sha256="4"*64, peer_snapshot_sha256=digest(snapshots))
+            if selection == "native_closure":
+                baseline["native_manifest_sha256"] = baseline.pop("administrator_history_sha256")
             scope.update(prior_release_id=baseline["prior_release_id"], staged_baseline=deepcopy(baseline))
     handler = binding.ControllerUpgradeObjective(scope, "1"*64,
         contract_version=binding.FINANCE_VERSION if selection == "finance_v2" else binding.VERSION)
@@ -109,7 +114,7 @@ def controller(tmp_path, monkeypatch, request):
     def raw(path, **_):
         return json.loads(path.read_text())
     def git(*args):
-        if selection in ("dependency_closure", "historical_closure") and args[0] == "show":
+        if selection in ("dependency_closure", "historical_closure", "native_closure") and args[0] == "show":
             from test_controller_dependency_closure import git_for_plan
             return git_for_plan(plan)(*args)
         if args == ("show",scope["rollback_sha"]+":"+native.source_for(scope)):
@@ -315,7 +320,7 @@ def interrupted_controller(controller, case, monkeypatch, tmp_path):
     return c
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2", "helper", "dependency_closure", "historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "helper", "dependency_closure", "historical_closure", "native_closure"], indirect=True)
 def test_interrupted_controller_restores_original_files_from_same_teams_claim(interrupted_controller):
     c = interrupted_controller
     # The actual retained-claim verifier checks the originally signed plan even
@@ -328,7 +333,7 @@ def test_interrupted_controller_restores_original_files_from_same_teams_claim(in
     assert c.handler.recover_interrupted() is False
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2", "helper", "dependency_closure", "historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "helper", "dependency_closure", "historical_closure", "native_closure"], indirect=True)
 @pytest.mark.parametrize("fault", ["missing_version", "unknown_version", "changed_version"])
 def test_recovery_rejects_changed_or_missing_original_version(interrupted_controller, fault):
     c = interrupted_controller
@@ -370,7 +375,7 @@ def test_finance_recovery_rejects_changed_installed_handler(interrupted_controll
     assert c.contents == before and not c.result.exists() and c.votes == ["original"]
 
 
-@pytest.mark.parametrize("controller", ["dependency_closure", "historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["dependency_closure", "historical_closure", "native_closure"], indirect=True)
 def test_fixed_closure_readback_uses_original_claim_and_fresh_installed_reader(interrupted_controller, monkeypatch):
     c = interrupted_controller
     # Retained real signed Root claim, with a fully installed disposable state.
@@ -424,16 +429,16 @@ def test_retained_repair_never_accepts_missing_original_authority(interrupted_co
     assert c.listener == ["active"] and c.votes == ["original"]
 
 
-@pytest.mark.parametrize("controller", ["historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["historical_closure", "native_closure"], indirect=True)
 def test_signed_historical_scope_changed_before_execution_never_writes(controller):
     c=controller
-    c.baseline["administrator_history_sha256"]="6"*64
+    c.baseline["native_manifest_sha256" if "native_manifest_sha256" in c.baseline else "administrator_history_sha256"] = "6"*64
     with pytest.raises(PermissionError,match="SCOPE_CHANGED"):
         c.handler.execute(c.claim,reauthorize=c.reauthorize)
     assert not c.writes and not c.votes and not c.ledger.exists()
 
 
-@pytest.mark.parametrize("controller", ["historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["historical_closure", "native_closure"], indirect=True)
 def test_historical_scope_requires_teams_even_for_legacy_apply(controller):
     c=controller
     with pytest.raises(PermissionError,match="TEAMS_REQUIRED"):
@@ -441,7 +446,7 @@ def test_historical_scope_requires_teams_even_for_legacy_apply(controller):
                             authorize=lambda _:("legacy-not-a-teams-claim",None))
     assert not c.writes and not c.ledger.exists()
 
-@pytest.mark.parametrize("controller", ["historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["historical_closure", "native_closure"], indirect=True)
 @pytest.mark.parametrize("fault", ["readback", "peers"])
 def test_postwrite_historical_drift_rolls_back_without_success(controller, monkeypatch, fault):
     c=controller
@@ -468,7 +473,7 @@ def test_postwrite_historical_drift_rolls_back_without_success(controller, monke
     assert json.loads(result.read_text())["status"]!="controller_installed_verified"
 
 
-@pytest.mark.parametrize("controller", ["historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["historical_closure", "native_closure"], indirect=True)
 @pytest.mark.parametrize("fault", ["baseline", "pointer"])
 def test_fresh_historical_receipt_refuses_postwrite_scope_drift(interrupted_controller, monkeypatch, fault):
     c=interrupted_controller
@@ -477,7 +482,7 @@ def test_fresh_historical_receipt_refuses_postwrite_scope_drift(interrupted_cont
     c.result.write_text(json.dumps({"status":"controller_installed_verified","scope_sha256":digest(c.scope)}))
     monkeypatch.setattr(native,"verified_teams_source",lambda *a,**kw:None)
     if fault=="baseline":
-        c.baseline["administrator_history_sha256"]="8"*64
+        c.baseline["native_manifest_sha256" if "native_manifest_sha256" in c.baseline else "administrator_history_sha256"] = "8"*64
     else:
         c.offer["review_source_sha"]="8"*40
     writes=deepcopy(c.writes)
@@ -485,7 +490,7 @@ def test_fresh_historical_receipt_refuses_postwrite_scope_drift(interrupted_cont
         native.maintenance_readback_report(digest(c.scope))
     assert c.writes==writes
 
-@pytest.mark.parametrize("controller", ["historical_closure"], indirect=True)
+@pytest.mark.parametrize("controller", ["historical_closure", "native_closure"], indirect=True)
 def test_historical_recovery_refuses_changed_pointer_before_restoration(interrupted_controller):
     c=interrupted_controller
     c.offer["review_source_sha"]="8"*40

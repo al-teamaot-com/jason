@@ -74,9 +74,7 @@ def _dependency_scope(scope):
     staged = scope.get("staged_baseline")
     if "staged_baseline" in scope:
         fields.add("staged_baseline")
-        need(isinstance(staged, dict) and set(staged) ==
-             {"prior_release_id", "offer_sha256", "receipt_sha256", "readback_sha256",
-              "administrator_history_sha256", "peer_snapshot_sha256"}
+        need(isinstance(staged, dict) and set(staged) == native.staged_closure_fields(staged.get("readback_sha256"))
              and isinstance(staged["prior_release_id"], str)
              and re.fullmatch(r"release-[0-9a-f]{16}", staged["prior_release_id"])
              and staged["prior_release_id"] == scope["prior_release_id"],
