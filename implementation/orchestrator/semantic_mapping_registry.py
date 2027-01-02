@@ -215,6 +215,10 @@ class JsonSemanticMappingRegistryLoader:
         if not isinstance(raw_mappings, list):
             raise ValueError("semantic mapping registry mappings must be a list")
 
+        for item in raw_mappings:
+            if not isinstance(item, Mapping) or type(item.get("active")) is not bool:
+                raise ValueError("semantic mapping active must be a boolean")
+
         mappings = tuple(
             ApprovedSemanticMapping(
                 mapping_id=str(item["mapping_id"]),
@@ -238,7 +242,7 @@ class JsonSemanticMappingRegistryLoader:
                     for value in item.get("capability_names", ())
                     if str(value).strip()
                 ),
-                active=bool(item["active"]),
+                active=item["active"],
             )
             for item in raw_mappings
         )
