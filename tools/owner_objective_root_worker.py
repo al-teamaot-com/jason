@@ -1051,6 +1051,7 @@ PRODUCTION_ACTION_SCOPES = {
     "PUBLISH-EXACT-ROOT-JSON-POLICY": "root-json-policy-publication-v1",
     "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW":
         "bounded-engineering-activation-v1",
+    "RESTORE-EXACT-RUNTIME-DNSFILTER-MOUNT": "runtime-dnsfilter-mount-recovery-v1",
     "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER":
         "root-breaker-recovery-timer-release-v1",
 }
