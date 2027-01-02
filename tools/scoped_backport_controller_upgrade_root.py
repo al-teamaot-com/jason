@@ -350,8 +350,20 @@ def _history_peer_snapshot(current):
     return peers
 
 
+def _administrator_history(readback_sha256):
+    from tools import owner_objective_root_worker as worker
+    return readback_sha256 == worker._HISTORY_LIVE
+
+
+def staged_closure_fields(readback_sha256):
+    evidence = ("administrator_history_sha256" if _administrator_history(readback_sha256)
+                else "native_manifest_sha256")
+    return {"prior_release_id", "offer_sha256", "receipt_sha256", "readback_sha256",
+            "peer_snapshot_sha256", evidence}
+
+
 def review_baseline(*, helper=False, closure_schema=None):
-    """An unsigned stage admits only the helper or exact pinned historical closure."""
+    """Bind maintenance to the verified predecessor without consuming the unsigned stage."""
     if (helper and closure_schema is not None) or closure_schema not in (None, upgrade.DEPENDENCY_CLOSURE):
         deny("CONTROLLER_UPGRADE_CLOSURE_SCHEMA")
     if not helper and closure_schema is None:
@@ -377,15 +389,13 @@ def review_baseline(*, helper=False, closure_schema=None):
     if (not current or current["release_id"] == m["release_id"]
             or current.get("release_policy_sha256") != m["release_policy_sha256"]):
         deny("CONTROLLER_UPGRADE_STAGE_BASELINE")
-    # Ordinary helper admission still requires the exact live native receipt.
-    # The fixed dependency closure may consume only the previously reviewed
-    # administrator lineage, not a different or caller-selected receipt.
-    history = None
-    if closure_schema is not None:
+    # Choose once from the trusted live readback, never from caller evidence
+    # or by falling back after a failed authority or journal check.
+    predecessor = current["release_id"]
+    historical = closure_schema is not None and _administrator_history(digest(current))
+    if historical:
         from tools import owner_objective_root_worker as worker
         predecessor = worker.maintenance_history_predecessor(current)
-    else:
-        predecessor = current["release_id"]
     name = predecessor + ".json"
     live.trusted_directory(live.PRIVATE / "offers")
     live.root_directory(live.PRIVATE / "offers")
@@ -402,7 +412,7 @@ def review_baseline(*, helper=False, closure_schema=None):
             or journal.get("outcome") != "production_components_verified"):
         deny("CONTROLLER_UPGRADE_PRIOR_RECEIPT")
     _prior_decision(prior, journal)
-    if closure_schema is not None:
+    if historical:
         raw = worker.root_read(path.parent / name, 0o600, maximum=16384)
         if json.loads(raw) != journal or journal.get("mutation_attempted") is not True:
             deny("CONTROLLER_UPGRADE_PRIOR_RECEIPT")
@@ -418,7 +428,7 @@ def review_baseline(*, helper=False, closure_schema=None):
                     revision=target["rollback_revision"], image_id=target["rollback_image"])
                 or live.inspect_container(host._rollback_name(service, m)) is not None):
             deny("CONTROLLER_UPGRADE_ORIGINAL_CHANGED")
-    peers = _history_peer_snapshot(current) if history is not None else {}
+    peers = _history_peer_snapshot(current) if closure_schema is not None else {}
     _require_idle_release()
     requests = dispatcher.AUTH / "requests"
     approvals = dispatcher.AUTH / "owner-approvals"
@@ -429,8 +439,12 @@ def review_baseline(*, helper=False, closure_schema=None):
         deny("CONTROLLER_UPGRADE_STAGE_BUSY_OR_CHANGED")
     baseline = dict(prior_release_id=current["release_id"], offer_sha256=digest(offer),
                     receipt_sha256=digest(journal), readback_sha256=digest(current))
-    if history is not None:
-        baseline.update(administrator_history_sha256=history, peer_snapshot_sha256=digest(peers))
+    if closure_schema is not None:
+        baseline["peer_snapshot_sha256"] = digest(peers)
+        if historical:
+            baseline["administrator_history_sha256"] = history
+        else:
+            baseline["native_manifest_sha256"] = digest(prior)
     return host, m, baseline
 
 
@@ -445,8 +459,7 @@ def maintenance_scope(plan, installer, reviewed, manifest, staged=None):
         active = live.active_staged_offer()
         permitted = (scope["action"] == upgrade.HELPER_ACTION or
                      (scope["action"] == upgrade.ACTION and plan.closure_schema == upgrade.DEPENDENCY_CLOSURE
-                      and set(staged) == {"prior_release_id", "offer_sha256", "receipt_sha256", "readback_sha256",
-                                          "administrator_history_sha256", "peer_snapshot_sha256"}))
+                      and set(staged) == staged_closure_fields(staged.get("readback_sha256"))))
         if (not permitted or not active or active["manifest"] != manifest
                 or digest(active) != staged["offer_sha256"] or mode != manifest["release_policy_sha256"]):
             deny("CONTROLLER_UPGRADE_STAGED_SCOPE")

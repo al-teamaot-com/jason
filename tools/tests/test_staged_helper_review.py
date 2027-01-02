@@ -142,8 +142,12 @@ def test_exact_staged_review_is_read_only_and_helper_only(staged, monkeypatch):
     "target_id", "target_image", "target_revision", "unhealthy", "rollback_name", "policy", "live_id",
     "stale_pointer", "pending_approval", "request", "pending_card", "unresolved_claim", "race",
     "peer_drift", "expired_claim", "missing_lock", "wrong_live_manifest"])
-def test_staged_review_rejects_unsafe_state(staged, monkeypatch, fault):
+@pytest.mark.parametrize("closure", [False, True])
+def test_staged_review_rejects_unsafe_state(staged, monkeypatch, fault, closure):
     s = staged
+    opts = {"closure_schema": root.upgrade.DEPENDENCY_CLOSURE} if closure else {"helper": True}
+    for item in s.items.values():
+        item["State"]["OOMKilled"] = False
     j = s.journal
     if fault == "foreign_prior": j["release_id"] = s.m["release_id"]
     if fault == "rollback": j["outcome"] = "rollback_verified"
@@ -196,7 +200,7 @@ def test_staged_review_rejects_unsafe_state(staged, monkeypatch, fault):
             put(s.candidate, {"outcome":"started"})
         monkeypatch.setattr(root,"_require_idle_release",concurrent)
     with pytest.raises((PermissionError, FileNotFoundError)):
-        root.review_baseline(helper=True)
+        root.review_baseline(**opts)
 
 
 def test_later_live_release_cannot_borrow_an_older_valid_receipt(staged):
@@ -210,9 +214,13 @@ def test_later_live_release_cannot_borrow_an_older_valid_receipt(staged):
 
 
 @pytest.mark.parametrize("fault", ["none","consumption","wrong_release","expired","signature","unknown_authority","directory","envelope"])
-def test_historical_owner_receipt_is_evidence_only(staged, monkeypatch, fault):
+@pytest.mark.parametrize("closure", [False, True])
+def test_historical_owner_receipt_is_evidence_only(staged, monkeypatch, fault, closure):
     import pwd
     s = staged
+    opts = {"closure_schema": root.upgrade.DEPENDENCY_CLOSURE} if closure else {"helper": True}
+    for item in s.items.values():
+        item["State"]["OOMKilled"] = False
     key = Ed25519PrivateKey.generate()
     proof = normal_proof(s.prior, key)
     aid = proof["payload"]["approval_id"]
@@ -238,10 +246,10 @@ def test_historical_owner_receipt_is_evidence_only(staged, monkeypatch, fault):
     file.chmod(0o600)
     before = snapshot(s)
     if fault == "none":
-        assert root.review_baseline(helper=True)[2]["receipt_sha256"] == digest(s.journal)
+        assert root.review_baseline(**opts)[2]["receipt_sha256"] == digest(s.journal)
     else:
         with pytest.raises(PermissionError):
-            root.review_baseline(helper=True)
+            root.review_baseline(**opts)
     assert snapshot(s) == before
 
 
@@ -303,3 +311,38 @@ def test_scoped_recheck_under_lock_and_rollback(staged, monkeypatch, fault):
         assert not writes and not root.LEDGER.exists()
     assert all(data[f.path]==(f.after if fault=="none" else f.before) for f in plan.files)
     assert not held and listeners==["active"] and not s.candidate.exists()
+
+
+def test_native_closure_binds_exact_receipt_and_peers(staged, monkeypatch):
+    from test_controller_dependency_closure import dependency_plan
+    s = staged
+    for item in s.items.values():
+        item["State"]["OOMKilled"] = False
+    monkeypatch.setattr(worker, "maintenance_history_predecessor",
+                        lambda *_: pytest.fail("unexpected administrator lineage"))
+    before = snapshot(s)
+    host, m, baseline = root.review_baseline(closure_schema=root.upgrade.DEPENDENCY_CLOSURE)
+    assert host is s.host and m == s.m
+    assert baseline["native_manifest_sha256"] == digest(s.prior)
+    assert "administrator_history_sha256" not in baseline
+    assert baseline["receipt_sha256"] == digest(s.journal)
+    assert baseline["peer_snapshot_sha256"] == digest(root._history_peer_snapshot(s.current))
+    scope = root.maintenance_scope(dependency_plan(), "c"*40, "a"*40, m, baseline)
+    assert binding.profile_for(scope, "7"*64).expected_steps()[0]["arguments"]["scope_sha256"] == digest(scope)
+    assert snapshot(s) == before
+    for change in ("wrong_kind", "both", "missing_peer", "bad_hash"):
+        altered = deepcopy(scope)
+        row = altered["staged_baseline"]
+        if change in ("wrong_kind", "both"):
+            row["administrator_history_sha256"] = row["native_manifest_sha256"]
+        if change == "wrong_kind":
+            del row["native_manifest_sha256"]
+        if change == "missing_peer":
+            del row["peer_snapshot_sha256"]
+        if change == "bad_hash":
+            row["native_manifest_sha256"] = "invalid"
+        with pytest.raises(PermissionError):
+            binding.profile_for(altered, "7"*64)
+    s.items["jason-mcp-pilot"]["State"]["OOMKilled"] = True
+    with pytest.raises(ScopedBackportDenied):
+        root.review_baseline(closure_schema=root.upgrade.DEPENDENCY_CLOSURE)
