@@ -71,8 +71,10 @@ def _run_hosted_runtime(settings: RuntimeSettings) -> None:
         processes.append(auxiliary)
         serving_settings = http_runtime_settings(settings)
 
+    from .aws_read_activation import load_invoice_admission
     application = build_runtime_application(
         serving_settings,
+        aws_read_admission=load_invoice_admission(serving_settings.openbao_url),
         health_probe=supervisor.health_status if supervisor is not None else None,
     )
     try:
