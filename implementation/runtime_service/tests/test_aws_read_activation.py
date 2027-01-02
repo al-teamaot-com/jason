@@ -52,18 +52,19 @@ class Audit:
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, request):
+    capability = getattr(request, "param", NAME)
     store=SQLiteIdentityAuthorityStore(tmp_path/'authority.db')
     store.put_identity(IdentityRecord(PRINCIPAL,'service','aot'))
-    grant=AuthorityGrant('g',PRINCIPAL,NAME,'aot',CLIENT,PermissionMode.OBSERVE)
+    grant=AuthorityGrant('g',PRINCIPAL,capability,'aot',CLIENT,PermissionMode.OBSERVE)
     store.put_grant(grant)
     authority=IdentityAuthorityService(identities=SQLiteIdentityRepository(store),
         grants=SQLiteAuthorityGrantRepository(store),approvals=SQLiteApprovalRepository(store),contexts=store)
-    decision=authority.evaluate(AuthorityRequest('r','corr',PRINCIPAL,'aot',CLIENT,NAME,
+    decision=authority.evaluate(AuthorityRequest('r','corr',PRINCIPAL,'aot',CLIENT,capability,
         PermissionMode.OBSERVE,'synthetic-verified'))
     assert decision.outcome is AuthorityOutcome.ALLOWED
     request=OrchestrationRequest(execution_id='exec',correlation_id='corr',principal_id=PRINCIPAL,
-        organization_id='aot',client_id=CLIENT,capability_name=NAME,capability_version='1.0',
+        organization_id='aot',client_id=CLIENT,capability_name=capability,capability_version='1.0',
         requested_mode='deterministic',orchestration_mode=OrchestrationMode.EXECUTE,
         authority_allowed=True,approval_present=False,risk='low',
         data_handling=DataHandlingPolicy('internal',False),budget=ExecutionBudget(Decimal(0)),
@@ -118,7 +119,7 @@ def test_exact_registration_metadata_and_resolver(setup):
     assert resolver._allowed_fields=={w.LOGICAL_SECRET:w.SECRET_FIELDS}
 
 
-def fake_chain(setup,monkeypatch,when=None):
+def fake_chain(setup,monkeypatch,when=None,invoice_response=None):
     store,_,_,*_=setup; calls=[]
     def revoke_at(stage):
         calls.append(stage)
@@ -132,6 +133,10 @@ def fake_chain(setup,monkeypatch,when=None):
     monkeypatch.setattr(w,'_credential_process',helper)
     class Client:
         def get_caller_identity(self):revoke_at('sts');return {'Account':ACCOUNT,'Arn':f'arn:aws:sts::{ACCOUNT}:assumed-role/SyntheticRead/7b'}
+        def list_invoice_summaries(self, **kwargs):
+            revoke_at("invoice")
+            calls.append(kwargs)
+            return invoice_response
         def describe_instances(self):revoke_at('ec2');return {'Reservations':[]}
         def close(self): pass
     monkeypatch.setattr(w,'_sdk_client',lambda *args:Client())
@@ -223,3 +228,59 @@ def test_future_or_limited_context_denied_before_credentials(setup,monkeypatch,f
     store.put_context(replace(ctx,**{field:value}))
     result=orchestrator(setup).execute(request)
     assert result.status is not OrchestrationStatus.SUCCEEDED and not result.output and calls==[]
+
+
+def billing_profile():
+    return replace(profile(), capabilities=frozenset({w.INVOICE_SUMMARY}), invoice_period=(2025, 7))
+
+
+def test_invoice_profile_is_dedicated_and_pinned():
+    p = billing_profile()
+    assert p.digest != replace(p, invoice_period=(2025, 8)).digest
+    assert p.operations == {(w.AwsService.INVOICING, "ListInvoiceSummaries")}
+    for changes in (dict(invoice_period=None), dict(invoice_period=(2025, True)),
+                    dict(capabilities=frozenset({NAME, w.INVOICE_SUMMARY})),
+                    dict(capabilities=frozenset({NAME})),
+                    dict(allowed_regions=frozenset({REGION, 'us-west-2'}))):
+        with pytest.raises(w.RolesAnywhereDenied):
+            replace(p, **changes).validate()
+
+
+@pytest.mark.parametrize("setup", [w.INVOICE_SUMMARY], indirect=True)
+@pytest.mark.parametrize("case", ["complete", "empty", "different_month", "wrong_account",
+                                  "consolidated", "pagination", "revoked", "future", "extra"])
+def test_invoice_observe(setup, monkeypatch, case):
+    p = billing_profile()
+    args = dict(region=REGION, year=2025, month=7)
+    period = {"Year": 2025, "Month": 7}
+    row = dict(AccountId=ACCOUNT, ReceiverRole="BUYER", InvoiceId="PRIVATE",
+               InvoiceType="INVOICE", BillingPeriod=period, BillSourceAccounts=[ACCOUNT],
+               BillSourceAccountsTotalCount=1, InvoicePDF="never-release")
+    response = {"InvoiceSummaries": [] if case == "empty" else [row]}
+    if case == "different_month":
+        args["month"] = 8
+    if case == "wrong_account":
+        row["AccountId"] = "999999999999"
+    if case == "consolidated":
+        row["BillSourceAccountsTotalCount"] = 2
+    if case == "pagination":
+        response["NextToken"] = "more"
+    if case == "future":
+        p = replace(p, invoice_period=(9999, 7))
+        args["year"] = 9999
+    if case == "extra":
+        args["account_id"] = ACCOUNT
+    calls = fake_chain(setup, monkeypatch, "invoice" if case == "revoked" else None, response)
+    assert register(setup, admission(p))
+    result = orchestrator(setup).execute(replace(setup[2], arguments=args))
+    if case in ("complete", "empty"):
+        assert result.status is OrchestrationStatus.SUCCEEDED, (result.reason_codes, result.error_code)
+        assert result.output == dict(year=2025, month=7, summary_count=int(case == "complete"))
+    else:
+        assert result.status is not OrchestrationStatus.SUCCEEDED and not result.output
+    if case in ("different_month", "future", "extra"):
+        assert not calls
+    else:
+        assert calls == ["resolve", "helper", "sts", "invoice", {
+            "Selector": {"ResourceType": "ACCOUNT_ID", "Value": ACCOUNT},
+            "Filter": {"BillingPeriod": period, "ReceiverRole": "BUYER"}}]

@@ -13,7 +13,7 @@ import re
 import urllib.request
 
 from connectors.aws.roles_anywhere_read import (
-    CAPABILITIES, LOGICAL_SECRET, SECRET_FIELDS, WorkerReadProfile,
+    CAPABILITIES, INVOICE_SUMMARY, LOGICAL_SECRET, SECRET_FIELDS, WorkerReadProfile,
     WorkerAwsInventoryConnector, dormant_worker_connector,
 )
 from connectors.core.contracts import ConnectorContext, ConnectorRequest, ConnectorResult
@@ -167,6 +167,14 @@ class AwsReadInvoker:
         _require(type(result) is ConnectorResult and result.capability == request.capability_name
                  and result.provider == "aws" and result.coverage_complete is True)
         classification = InformationHandlingClass.METADATA_ONLY
+        if request.capability_name == INVOICE_SUMMARY:
+            # Release only the validated count for the pinned month.
+            data = result.data
+            _require(set(data) == {"year", "month", "summary_count"}
+                     and all(type(v) is int for v in data.values())
+                     and (data["year"], data["month"]) == p.invoice_period
+                     and data["summary_count"] >= 0)
+            classification = InformationHandlingClass.RELEASABLE
         auth = InformationAuthorizationEnvelope(
             handling_class=classification,
             decisions={action: InformationAuthorizationDecision(
@@ -199,7 +207,9 @@ def register_aws_read_runtime(*, admission: AwsReadAdmission | None, maintenance
     definitions = []
     for name in sorted(names):
         base = _read_capability(now=now, capability_name=name, display_name=name,
-            business_purpose="Bound AWS resource metadata inventory only.", resource_types=name,
+            business_purpose=("Count single-account buyer summaries for one closed month."
+                              if name == INVOICE_SUMMARY else "Bound AWS resource metadata inventory only."),
+            resource_types=name,
             operation="list", selector_keys="", fact_hints="AWS exact inventory",
             authoritative_change_sources=("AWS API reference",),
             client_isolation_required=admission.profile.client_id is not None)
