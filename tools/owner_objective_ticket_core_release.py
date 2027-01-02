@@ -852,7 +852,11 @@ class TicketCoreReleaseHost:
         path = self._path(plan, "result")
         if not os.path.lexists(path):
             return None
-        result = a.document(install.read(path, 0, 0o400))
+        return self.validate_terminal_result(plan, reference, install.read(path, 0, 0o400))
+
+    @staticmethod
+    def validate_terminal_result(plan, reference, raw):
+        result = a.document(raw)
         need(set(result) == {"status", "scope_sha256", "teams_claim", "readback", "journal_admission"}
              and result["scope_sha256"] == plan.digest and result["teams_claim"] == reference,
              "DURABLE_RESULT_BINDING")
@@ -2036,7 +2040,11 @@ class CoreRepairHost(TicketCoreReleaseHost):
     def terminal_result(self,plan,reference):
         path=self._path(plan,"result")
         if not os.path.lexists(path): return None
-        result=a.document(install.read(path,0,0o400))
+        return self.validate_terminal_result(plan, reference, install.read(path, 0, 0o400))
+
+    @staticmethod
+    def validate_terminal_result(plan, reference, raw):
+        result = a.document(raw)
         need(set(result)=={"status","scope_sha256","teams_claim","readback","journal_admission"}
              and result["scope_sha256"]==plan.digest and result["teams_claim"]==reference,"DURABLE_RESULT_BINDING")
         restoration=result["journal_admission"]
