@@ -34,7 +34,9 @@ REQUIRED_SEALS = 0x000f
 
 LOGICAL_SECRET = "aws.readonly.assume_role"
 SECRET_FIELDS = frozenset({"certificate_pem", "private_key_pem", "certificate_sha256"})
+INVOICE_SUMMARY = "aws.invoicing.summaries.list"
 CAPABILITIES = {
+    INVOICE_SUMMARY: (AwsService.INVOICING, "ListInvoiceSummaries"),
     "aws.ec2.instances.list": (AwsService.EC2, "DescribeInstances"),
     "aws.ec2.volumes.list": (AwsService.EC2, "DescribeVolumes"),
     "aws.route53.zones.list": (AwsService.ROUTE53, "ListHostedZones"),
@@ -45,6 +47,7 @@ CAPABILITIES = {
     "aws.backup.jobs.list": (AwsService.BACKUP, "ListBackupJobs"),
 }
 _METHODS = {
+    (AwsService.INVOICING, "ListInvoiceSummaries"): "list_invoice_summaries",
     (AwsService.STS, "GetCallerIdentity"): "get_caller_identity",
     (AwsService.EC2, "DescribeInstances"): "describe_instances",
     (AwsService.EC2, "DescribeVolumes"): "describe_volumes",
@@ -85,6 +88,7 @@ class WorkerReadProfile:
     capabilities: frozenset[str]
     allowed_regions: frozenset[str]
     allowed_hosted_zones: frozenset[str] = frozenset()
+    invoice_period: tuple[int, int] | None = None
 
     def validate(self):
         _need(type(self.enabled) is bool and type(self.binding) is AwsCredentialBinding
@@ -116,6 +120,16 @@ class WorkerReadProfile:
                       for x in self.allowed_hosted_zones)
               and (bool(self.allowed_hosted_zones) ==
                    ("aws.route53.records.list" in self.capabilities)), "AWS_WORKER_PROFILE_INVALID")
+        if INVOICE_SUMMARY in self.capabilities:
+            period = self.invoice_period
+            _need(self.capabilities == {INVOICE_SUMMARY}
+                  and self.allowed_regions == {"us-east-1"}
+                  and type(period) is tuple and len(period) == 2
+                  and all(type(v) is int for v in period)
+                  and 1 <= period[1] <= 12 and (2025, 6) <= period <= (9999, 12),
+                  "AWS_BILLING_PROFILE_INVALID")
+        else:
+            _need(self.invoice_period is None, "AWS_WORKER_PROFILE_INVALID")
         return self
 
     @property
@@ -130,6 +144,8 @@ class WorkerReadProfile:
     def digest(self):
         self.validate()
         value = asdict(self)
+        if self.invoice_period is None:  # Preserve existing inventory profile digests.
+            del value["invoice_period"]
         for k in ("capabilities","allowed_regions","allowed_hosted_zones"):
             value[k] = sorted(value[k])
         return sha256(json.dumps(value,sort_keys=True,separators=(",",":"),
@@ -357,6 +373,8 @@ class _BoundTransport:
         if self.authority_check is not None:self.authority_check()
     def read(self,service,action,region,arguments):
         op=(service,action);p=self.p
+        if service is AwsService.INVOICING:
+            _need("NextToken" not in arguments, "AWS_SINGLE_PAGE_REQUIRED")
         _need(op in _METHODS and (op in p.operations or op==(AwsService.STS,"GetCallerIdentity"))
               and region in p.allowed_regions
               and (op==(AwsService.STS,"GetCallerIdentity") or self.identity_verified),
@@ -425,9 +443,18 @@ class WorkerAwsInventoryConnector:
               and type(args) is dict and "region" in args,"AWS_WORKER_SCOPE")
         service,action=CAPABILITIES[ctx.capability]
         _need(args["region"] is None or type(args["region"]) is str,"AWS_WORKER_SCOPE")
+        region = args["region"]
+        if service is AwsService.INVOICING:
+            now = datetime.now(timezone.utc)
+            _need(callable(self.authority_check) and region == "us-east-1"
+                  and set(args) == {"region", "year", "month"}
+                  and type(args["year"]) is int and type(args["month"]) is int
+                  and (args["year"], args["month"]) == p.invoice_period < (now.year, now.month),
+                  "AWS_BILLING_SCOPE")
+            region = None  # Global service, fixed endpoint in read_complete_inventory.
         try:
             cloud=AwsCloudRequest(service,action,p.binding.account_id,p.binding.organization_id,
-                args["region"],parameters={k:v for k,v in args.items() if k!="region"})
+                region,parameters={k:v for k,v in args.items() if k!="region"})
         except (TypeError,ValueError):cloud=None
         _need(cloud is not None,"AWS_WORKER_SCOPE")
         transport=_BoundTransport(p,self.secrets,ctx,self.authority_check)
@@ -435,6 +462,12 @@ class WorkerAwsInventoryConnector:
             result=read_complete_inventory(cloud,binding=p.binding,allowed_regions=p.allowed_regions,
                 allowed_operations=p.operations,allowed_hosted_zones=p.allowed_hosted_zones,transport=transport)
             transport.require_current_result()
+            if service is AwsService.INVOICING:
+                # Only an aggregate leaves the worker. No invoice IDs, URLs or amounts.
+                year, month = p.invoice_period
+                return ConnectorResult(capability=ctx.capability, provider=self.provider_name,
+                    data={"year": year, "month": month, "summary_count": len(result.records)},
+                    coverage_complete=True)
             return ConnectorResult(capability=ctx.capability,provider=self.provider_name,
                 data={"account_id":result.account_id,"region":result.region,"pages":result.pages,
                       "selection":dict(result.selection),"records":result.records},coverage_complete=True)
