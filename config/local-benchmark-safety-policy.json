@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0",
+  "gate_available_mib": 3500,
+  "gate_swap_free_mib": 4090,
+  "baseline_available_mib": 12000,
+  "baseline_swap_free_mib": 4090,
+  "runtime_available_mib": 3500,
+  "runtime_swap_floor_mib": 4090,
+  "max_swap_drop_mib": 16,
+  "baseline_samples": 60,
+  "sample_interval_ms": 1000
+}
