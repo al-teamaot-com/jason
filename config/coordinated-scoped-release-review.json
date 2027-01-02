@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "1c9533d52d93e343628d7f77cc0437778c9e5e08",
-  "manifest_sha256": "ce256f0870d40523cbce54e57025cc2102860aab0a22e8f732d7d880acc76cdb",
+  "candidate_sha": "1f169c3dda98c6f05c5d50b9da42caaf79907f51",
+  "manifest_sha256": "ab6b2f76c109b3d1d5ff0a949896122eab0dbae64c9dddff2314f49d861ba378",
   "production_authority": false,
-  "profile": "entra-pilot-runtime-selector-v1",
+  "profile": "aws-billing-runtime-dormant-v1",
   "schema_version": "3.0",
-  "scope_sha256": "5502ca3e9e75197c1c2b80f9fde067d64721887e2c4c12776a4ba965c05ab774"
+  "scope_sha256": "bd84999e28f5544d55d8ec26047803e1e63e859834abfb509c6f649417db18ab"
 }
