@@ -2,7 +2,7 @@
   "dashboards": [
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-ai-prompt-registry.json",
-      "sha256": "9dd6c77d5e70bf3940d14c45b80d08e1cbb1a9155836041444b5bfefb5a0f18e",
+      "sha256": "d8fb8d93c33cb64cc864b24573cabc2b4bb16dc89e6583d1eedb1916a0a8f538",
       "title": "Jason AI Prompt Registry",
       "uid": "jason-ai-prompt-registry"
     },
@@ -14,7 +14,7 @@
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-autonomy-flight-recorder.json",
-      "sha256": "6fb5c59d26178a4546c46cd6ad45609bb1e5c8fc2246f3ac5a933ac98b09b06c",
+      "sha256": "f44bc6e07205be244e64d205500c30ab80b4b56b1f1a61ba6d97da273d80964d",
       "title": "Jason Flight Recorder",
       "uid": "jason-autonomy-flight-recorder"
     },
@@ -26,19 +26,19 @@
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-command-center.json",
-      "sha256": "9a4a83a3515a44516754fba37a0260b9c5172dc3f973d4049f6487b298c6644f",
+      "sha256": "cd1d109d2aead1c11901f54992741cd983ae8535720bcaf04ee190c0d22cc485",
       "title": "Jason Command Center",
       "uid": "jason-command-center"
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-communication-templates.json",
-      "sha256": "fb5b945e41b6e46349256e05e74d64b8a78007a5275d282a683eb80eaf20b4f9",
+      "sha256": "36ce189a19d7608751d3afbf71f8e913122cca79fd87f1c3b908a72b57e0eaeb",
       "title": "Jason Approved Client Communications",
       "uid": "jason-communication-templates"
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-completion-gaps.json",
-      "sha256": "784ad2900f589cde4c4b4928aaeddf3ae1169bb88ae1062a592c50821088caf1",
+      "sha256": "1abe1c4b9950e05f42cc0598a1983823a487ca26f0fc0edf960e9bb0e7a11ec5",
       "title": "Why Jason Couldn't Complete Work",
       "uid": "jason-completion-gaps"
     },
@@ -50,7 +50,7 @@
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-component-engineering.json",
-      "sha256": "c97d1b81a9f10cd77466afb06dc364d7aa9cdc99c14c6d98e8e23949cf6dfec3",
+      "sha256": "3754466f16b9334b6017fa1a778d01353eb1dbc64cb4107591e5cc77b59dea02",
       "title": "Jason Component Engineering",
       "uid": "jason-component-engineering"
     },
@@ -62,7 +62,7 @@
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-drmm-site-variable-registry.json",
-      "sha256": "731c6348da327725f21a3c3726abd17f4d0702cdf8a50c0e65a333c4d783fd23",
+      "sha256": "8849b489ecb28e94487357c7254bcaaa24f36b67d562799c7e50c92f01755fe4",
       "title": "Jason DRMM Site Variable Registry",
       "uid": "jason-drmm-site-variable-registry"
     },
@@ -104,13 +104,13 @@
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-support-todo.json",
-      "sha256": "75cfce54e4faae07c969fa8f8a199434765fff32e0d25947675c78090f43a752",
+      "sha256": "e57a1b029f777adf47d516856d03f6670f4782773670b28b99d57206841e478a",
       "title": "Jason Support & To Do",
       "uid": "jason-support-todo"
     },
     {
       "path": "infrastructure/showcase/grafana/dashboards/jason-toner-readiness.json",
-      "sha256": "b3454358c05d63d2dab926ad81a0ca3035e7d3135e77017692e03c7362b66125",
+      "sha256": "93daf1b3a39c590e551cc75e9438afff02b18b7c7817f0536d6d3f105563b927",
       "title": "AOT Toner Readiness",
       "uid": "jason-toner-readiness"
     },
@@ -171,5 +171,11 @@
       "query": "jason_openai_org_cost_usd_mtd"
     }
   ],
-  "schema_version": "1.0"
+  "schema_version": "1.0",
+  "telemetry_policy": {
+    "max_unique_queries": 256,
+    "query_budget_seconds": 25,
+    "report_max_age_seconds": 600,
+    "scan_max_age_seconds": 300
+  }
 }

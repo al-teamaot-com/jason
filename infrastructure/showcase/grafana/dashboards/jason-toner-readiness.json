@@ -29,7 +29,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0
+          "decimals": 0,
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -62,7 +63,8 @@
         }
       ],
       "title": "Ship Today",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -71,7 +73,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0
+          "decimals": 0,
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -104,7 +107,8 @@
         }
       ],
       "title": "Ship Soon",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -113,7 +117,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0
+          "decimals": 0,
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -146,7 +151,8 @@
         }
       ],
       "title": "Needs Review",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -155,7 +161,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0
+          "decimals": 0,
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -188,7 +195,8 @@
         }
       ],
       "title": "Watch",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -198,7 +206,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "percent"
+          "unit": "percent",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -222,7 +231,8 @@
         }
       ],
       "title": "SHIP TODAY \u2014 review before acting",
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -232,7 +242,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "percent"
+          "unit": "percent",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -256,7 +267,8 @@
         }
       ],
       "title": "SHIP SOON \u2014 next 7\u201314 days",
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -265,7 +277,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0
+          "decimals": 0,
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -292,7 +305,8 @@
         }
       ],
       "title": "Detected cartridge replacement events",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "gridPos": {
@@ -317,7 +331,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 1,
-          "unit": "s"
+          "unit": "s",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -350,7 +365,8 @@
         }
       ],
       "title": "KFS Collector Age",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -360,7 +376,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -393,7 +410,8 @@
         }
       ],
       "title": "Devices Not Current",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -403,7 +421,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -436,7 +455,8 @@
         }
       ],
       "title": "Toner Streams Not Current",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -445,7 +465,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0
+          "decimals": 0,
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -469,7 +490,8 @@
         }
       ],
       "title": "NEEDS REVIEW \u2014 stale/missing telemetry or unresolved identity",
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     }
   ],
   "refresh": "1h",
@@ -491,5 +513,6 @@
   "timezone": "browser",
   "title": "AOT Toner Readiness",
   "uid": "jason-toner-readiness",
-  "version": 1
+  "version": 1,
+  "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
 }

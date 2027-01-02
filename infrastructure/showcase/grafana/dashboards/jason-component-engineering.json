@@ -30,7 +30,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -61,7 +62,8 @@
         }
       ],
       "title": "Active Engineering Requests",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -71,7 +73,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -102,7 +105,8 @@
         }
       ],
       "title": "Total Requests",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -112,7 +116,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -143,7 +148,8 @@
         }
       ],
       "title": "Read-only Opportunities",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -153,7 +159,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -184,14 +191,15 @@
         }
       ],
       "title": "Modifying / Disruptive",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
-      "description": "Durable, de-duplicated improvement requests with the proposed JASON production component name and ready-to-use description.",
+      "description": "Durable, de-duplicated improvement requests with the proposed JASON production component name and ready-to-use description. Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
       "gridPos": {
         "h": 14,
         "w": 24,
@@ -248,7 +256,12 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
@@ -290,7 +303,13 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
@@ -332,7 +351,13 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     }
   ],
   "refresh": "30s",
@@ -353,5 +378,6 @@
   "timezone": "browser",
   "title": "Jason Component Engineering",
   "uid": "jason-component-engineering",
-  "version": 1
+  "version": 1,
+  "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
 }

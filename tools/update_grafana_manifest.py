@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, hashlib, json
+import argparse, hashlib, json, sys
 from pathlib import Path
+
+if not __package__:
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from infrastructure.showcase.grafana_telemetry_policy import telemetry_policy
 
 REQUIRED_METRICS=[
  {"id":"operations-configuration-up","query":"up{job=\"jason-operations-configuration\"} == 1"},
@@ -25,7 +29,15 @@ def main()->int:
   data=json.loads(path.read_text(encoding='utf-8'))
   if not data.get('uid') or not data.get('title'): raise SystemExit(f'missing uid/title: {path}')
   dashboards.append({'uid':data['uid'],'title':data['title'],'path':str(path.relative_to(root)),'sha256':digest(path)})
+ # Preserve the previously reviewed configuration (not caller defaults).
+ prior = root/'config/observability/grafana-dashboard-manifest.json'
+ policy = None
+ if prior.exists():
+  existing = json.loads(prior.read_text(encoding='utf-8'))
+  if 'telemetry_policy' in existing:
+   policy = telemetry_policy(existing)
  payload={'schema_version':'1.0','provider':{'name':'Jason Command Center','folder':'Jason'},'required_datasources':[{'uid':'jason-prometheus','type':'prometheus'}],'dashboards':dashboards,'required_metrics':REQUIRED_METRICS}
+ if policy is not None: payload['telemetry_policy']=policy
  out.parent.mkdir(parents=True,exist_ok=True); out.write_text(json.dumps(payload,indent=2,sort_keys=True)+'\n',encoding='utf-8')
  print(f'GRAFANA_MANIFEST_DASHBOARDS={len(dashboards)}'); print(f'OUTPUT={out}')
  return 0
