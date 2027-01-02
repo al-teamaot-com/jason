@@ -205,6 +205,18 @@ jobs:
           docker image inspect --format '{{.Id}}' "$image" > ci-release-evidence/grafana/image-id.txt
           cp config/observability/grafana-dashboard-manifest.json ci-release-evidence/grafana/
           (cd ci-release-evidence/grafana && sha256sum provisioning-proof.json image-id.txt grafana-dashboard-manifest.json > SHA256SUMS)
+      - name: Check out exact pre-repair dashboard fixture
+        uses: actions/checkout@v4
+        with:
+          ref: 5c1bc60551a254d1e8f54b32d228f2bbff5fd7be
+          path: ci-grafana-baseline
+          persist-credentials: false
+      - name: Verify disposable Grafana forward and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 infrastructure/showcase/tests/grafana_disposable_rollback.py
+          (cd ci-release-evidence/grafana && sha256sum forward-rollback-proof.json >> SHA256SUMS)
       - name: Retain dashboard provisioning proof
         uses: actions/upload-artifact@v4
         with:
