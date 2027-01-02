@@ -97,15 +97,20 @@ def owner_generic_enabled() -> bool:
 
 
 def verify_aot_owner_group_member(*, reader, policy, user_oid: str) -> None:
+    _verify_group_member(reader=reader, tenant=policy.tenant, group_id=policy.owner_group_oid,
+                         name=policy.owner_group_name, user_oid=user_oid)
+
+
+def _verify_group_member(*, reader, tenant, group_id, name, user_oid):
     """Require the exact live AOT security group and direct active membership."""
-    if reader is None or not policy.owner_group_oid:
+    if reader is None or not group_id:
         raise PermissionError("AUTOTASK_OWNER_GROUP_READER_UNAVAILABLE")
     group = reader.read_group(
-        tenant_id=policy.tenant, group_id=policy.owner_group_oid,
+        tenant_id=tenant, group_id=group_id,
     )
     if (not isinstance(group, Mapping)
-            or group.get("id") != policy.owner_group_oid
-            or group.get("displayName") != policy.owner_group_name
+            or group.get("id") != group_id
+            or group.get("displayName") != name
             or group.get("securityEnabled") is not True
             or group.get("mailEnabled") is not False
             or group.get("isAssignableToRole") is not False
@@ -113,13 +118,13 @@ def verify_aot_owner_group_member(*, reader, policy, user_oid: str) -> None:
             or group.get("groupTypes") != []):
         raise PermissionError("AUTOTASK_OWNER_GROUP_ENTITY_NOT_VERIFIED")
     user = reader.read_user(
-        tenant_id=policy.tenant, user_id=user_oid,
+        tenant_id=tenant, user_id=user_oid,
     )
     if (not isinstance(user, Mapping)
             or user.get("id") != user_oid
             or user.get("accountEnabled") is not True
             or reader.is_member(
-                tenant_id=policy.tenant, group_id=policy.owner_group_oid,
+                tenant_id=tenant, group_id=group_id,
                 user_id=user_oid,
             ) is not True):
         raise PermissionError("AUTOTASK_OWNER_GROUP_MEMBERSHIP_DENIED")
@@ -171,6 +176,56 @@ class AutotaskOwnerGroupSubjectResolver:
             reader=self.reader, policy=policy, user_oid=user_oid,
         )
         return ("group:entra:" + policy.owner_group_oid,)
+
+
+@dataclass(frozen=True, slots=True)
+class ClientTechnicianGroupResolver:
+    """Resolve membership only for isolated, registered actions with exact grants."""
+    reader: Any
+    bindings: Any
+    capabilities: Any
+    grants: Any
+
+    def subjects_for(self, *, request, identity) -> tuple[str, ...]:
+        from .autotask_owner_group_policy import read_technician_group
+        if (not request.client_id or request.requested_mode is not PermissionMode.EXECUTE
+                or request.authentication_assurance != "entra-oauth-bearer"
+                or identity.identity_type != "human" or identity.status != "active"
+                or identity.identity_id != request.principal_id
+                or identity.organization_id != request.organization_id
+                or not request.principal_id.startswith("person-entra-")):
+            return ()
+        owner = read_owner_policy()
+        if not owner.enabled or request.organization_id != owner.organization or request.principal_id == owner.owner_principal:
+            return ()
+        group = read_technician_group(owner)
+        if group is None:
+            return ()
+        subject = "group:entra:" + group.group_id
+        if not any(g.status == "active" and g.subject_id == subject and g.approval_required is True
+                   and g.permission is PermissionMode.EXECUTE and g.organization_id == group.organization
+                   and g.capability == request.capability and g.client_id == request.client_id
+                   for g in self.grants.list_for_subject(subject)):
+            return ()
+        cap = self.capabilities.get_current(capability_name=request.capability, allow_pilot=False)
+        if (cap.lifecycle_status is not CapabilityLifecycle.ACTIVE
+                or cap.capability_name != request.capability or cap.client_isolation_required is not True
+                or cap.tenant_isolation_required is not True or cap.approval.required is not True
+                or cap.metadata.get("mcp_action_enabled") != "true"
+                or cap.metadata.get("write_capability") != "true"
+                or cap.metadata.get("client_context_selector") != "jason_client_id"):
+            return ()
+        raw = request.principal_id.removeprefix("person-entra-")
+        oid = UUID(hex=raw)
+        if raw != oid.hex or str(oid) in {owner.owner_oid, owner.microsoft_admin_oid}:
+            return ()
+        binding = self.bindings.find(microsoft_tenant_id=group.tenant, microsoft_object_id=str(oid))
+        if (binding is None or binding.status != "active" or binding.client_id is not None
+                or binding.jason_identity_id != request.principal_id):
+            return ()
+        _verify_group_member(reader=self.reader, tenant=group.tenant, group_id=group.group_id,
+                             name=group.group_name, user_oid=str(oid))
+        return (subject,)
 
 
 def ensure_owner_group_autotask_authority(identity_authority, *, enabled: bool) -> bool:
