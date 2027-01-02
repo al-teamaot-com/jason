@@ -10,21 +10,24 @@
   "panels": [
     {
       "type": "stat",
-      "title": "Jason Completed \u2014 48h",
+      "title": "Tickets evaluated \u2014 latest complete scan",
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
       "targets": [
         {
-          "expr": "jason_ticket_lifecycle_48h{state=\"completed\"}",
-          "refId": "A"
+          "expr": "((jason_ticket_core_scan{metric=\"evaluated\"}) and on(job,instance) (jason_ticket_core_scan_fresh == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -47,25 +50,29 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto"
-      }
+      },
+      "description": "Exact canonical completed scan aggregate; no data if stale, malformed, or newer failed attempt."
     },
     {
       "type": "stat",
-      "title": "Claimed / In Progress \u2014 48h",
+      "title": "Admission candidates eligible \u2014 latest complete scan",
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
       "targets": [
         {
-          "expr": "jason_ticket_lifecycle_48h{state=\"claimed\"}",
-          "refId": "A"
+          "expr": "((jason_ticket_core_scan{metric=\"eligible\"}) and on(job,instance) (jason_ticket_core_scan_fresh == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -88,25 +95,29 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto"
-      }
+      },
+      "description": "Exact canonical completed scan aggregate; no data if stale, malformed, or newer failed attempt."
     },
     {
       "type": "stat",
-      "title": "Returned to Help Desk I \u2014 48h",
+      "title": "New work selected \u2014 latest complete scan",
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
       "targets": [
         {
-          "expr": "jason_ticket_lifecycle_48h{state=\"returned_helpdesk\"}",
-          "refId": "A"
+          "expr": "((jason_ticket_core_scan{metric=\"selected\"}) and on(job,instance) (jason_ticket_core_scan_fresh == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -129,25 +140,29 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto"
-      }
+      },
+      "description": "Exact canonical completed scan aggregate; no data if stale, malformed, or newer failed attempt."
     },
     {
       "type": "stat",
-      "title": "Human Review \u2014 Current",
+      "title": "Human review \u2014 latest complete scan",
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
       "targets": [
         {
-          "expr": "jason_ticket_lifecycle_48h{state=\"human_review\"}",
-          "refId": "A"
+          "expr": "((jason_ticket_core_scan{metric=\"human_review\"}) and on(job,instance) (jason_ticket_core_scan_fresh == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -170,21 +185,254 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto"
-      }
+      },
+      "description": "Exact canonical completed scan aggregate; no data if stale, malformed, or newer failed attempt."
     },
     {
-      "type": "table",
-      "title": "Jason Ticket Status \u2014 Current",
+      "type": "stat",
+      "title": "Core scan source available",
       "datasource": {
         "type": "prometheus",
         "uid": "jason-prometheus"
       },
       "targets": [
         {
-          "expr": "jason_ticket_worker_classification",
+          "expr": "(jason_ticket_core_scan_source_available) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "short",
+          "noValue": "Not verified",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Not verified",
+                  "color": "red",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Verified",
+                  "color": "green",
+                  "index": 1
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "description": "1 = coherent canonical ledger and attempt evidence; 0 = unavailable. No last-scan count is invented."
+    },
+    {
+      "type": "stat",
+      "title": "Latest completed scan fresh",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jason-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "(jason_ticket_core_scan_fresh) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "short",
+          "noValue": "Not verified",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Not verified",
+                  "color": "red",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Verified",
+                  "color": "green",
+                  "index": 1
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "description": "1 = verified successful scan within configured freshness, with no later failed attempt; 0 = not verified."
+    },
+    {
+      "type": "stat",
+      "title": "Failed attempt since last success",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jason-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "(jason_ticket_core_failure_since_success) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "short",
+          "noValue": "Not verified",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "None recorded",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Failure recorded",
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "description": "1 = worker recorded a later failed attempt; counts withheld until a true completed scan."
+    },
+    {
+      "type": "stat",
+      "title": "Last completed scan age",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jason-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "(time() - jason_ticket_core_last_success_timestamp_seconds) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "s",
+          "noValue": "Not verified"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "description": "Age of latest actually recorded successful scan; independent of newer failed attempts."
+    },
+    {
+      "type": "table",
+      "title": "Ticket classifications \u2014 latest verified scan",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jason-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "((jason_ticket_core_classification) and on(job,instance) (jason_ticket_core_classification_available == 1)) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_ticket_core_scan_source_available)) < 60)",
           "format": "table",
           "instant": true,
-          "refId": "A"
+          "refId": "A",
+          "range": false
         }
       ],
       "transformations": [
@@ -205,15 +453,20 @@
         }
       ],
       "gridPos": {
-        "h": 4,
+        "h": 8,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 9
       },
       "options": {
         "showHeader": true
       },
-      "description": "Current autonomous ticket-worker classifications. Rolling 48-hour lifecycle counts above are derived only from Jason autonomous governed ticket updates with successful readback verification."
+      "description": "Fixed state-only counts from the same completed scan; withheld if classifications are not coherent. These are not rolling 48-hour outcome counts.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "type": "stat",
@@ -263,7 +516,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 9
+        "y": 17
       },
       "options": {
         "reduceOptions": {
@@ -305,7 +558,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 9
+        "y": 17
       },
       "options": {
         "reduceOptions": {
@@ -347,7 +600,7 @@
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 9
+        "y": 17
       },
       "options": {
         "reduceOptions": {
@@ -389,7 +642,7 @@
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 9
+        "y": 17
       },
       "options": {
         "reduceOptions": {
@@ -431,7 +684,7 @@
         "h": 4,
         "w": 4,
         "x": 16,
-        "y": 9
+        "y": 17
       },
       "options": {
         "reduceOptions": {
@@ -469,7 +722,7 @@
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 9
+        "y": 17
       },
       "options": {
         "reduceOptions": {
@@ -531,7 +784,7 @@
         "h": 10,
         "w": 14,
         "x": 0,
-        "y": 13
+        "y": 21
       },
       "options": {
         "showHeader": true
@@ -572,7 +825,7 @@
         "h": 4,
         "w": 5,
         "x": 14,
-        "y": 13
+        "y": 21
       },
       "options": {
         "reduceOptions": {
@@ -624,7 +877,7 @@
         "h": 4,
         "w": 5,
         "x": 19,
-        "y": 13
+        "y": 21
       },
       "options": {
         "reduceOptions": {
@@ -676,7 +929,7 @@
         "h": 4,
         "w": 5,
         "x": 14,
-        "y": 17
+        "y": 25
       },
       "options": {
         "reduceOptions": {
@@ -728,7 +981,7 @@
         "h": 4,
         "w": 5,
         "x": 19,
-        "y": 17
+        "y": 25
       },
       "options": {
         "reduceOptions": {
@@ -791,7 +1044,7 @@
         "h": 4,
         "w": 10,
         "x": 14,
-        "y": 21
+        "y": 29
       },
       "options": {
         "reduceOptions": {
@@ -839,7 +1092,7 @@
         "h": 8,
         "w": 10,
         "x": 14,
-        "y": 25
+        "y": 33
       },
       "options": {
         "legend": {
@@ -861,7 +1114,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 33
+        "y": 41
       },
       "panels": []
     },
@@ -888,7 +1141,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 34
+        "y": 42
       },
       "options": {
         "reduceOptions": {
@@ -929,7 +1182,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 34
+        "y": 42
       },
       "options": {
         "reduceOptions": {
@@ -968,7 +1221,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 34
+        "y": 42
       },
       "options": {
         "reduceOptions": {
@@ -1006,7 +1259,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 34
+        "y": 42
       },
       "options": {
         "reduceOptions": {
@@ -1045,7 +1298,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 38
+        "y": 46
       },
       "options": {
         "reduceOptions": {
@@ -1083,7 +1336,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 38
+        "y": 46
       },
       "options": {
         "reduceOptions": {
@@ -1121,7 +1374,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 38
+        "y": 46
       },
       "options": {
         "reduceOptions": {
@@ -1174,7 +1427,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 38
+        "y": 46
       },
       "options": {
         "reduceOptions": {
@@ -1223,7 +1476,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 42
+        "y": 50
       },
       "options": {
         "legend": {
@@ -1263,7 +1516,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 42
+        "y": 50
       },
       "options": {
         "displayMode": "gradient",
@@ -1288,7 +1541,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 50
+        "y": 58
       },
       "panels": []
     },
@@ -1336,7 +1589,7 @@
         "h": 10,
         "w": 16,
         "x": 0,
-        "y": 51
+        "y": 59
       },
       "options": {
         "showHeader": true
@@ -1368,7 +1621,7 @@
         "h": 10,
         "w": 8,
         "x": 16,
-        "y": 51
+        "y": 59
       },
       "options": {
         "displayMode": "gradient",
@@ -1429,7 +1682,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 61
+        "y": 69
       },
       "options": {
         "showHeader": true
@@ -1483,7 +1736,7 @@
         "h": 4,
         "w": 12,
         "x": 0,
-        "y": 71
+        "y": 79
       }
     },
     {
@@ -1533,7 +1786,7 @@
         "h": 4,
         "w": 12,
         "x": 12,
-        "y": 71
+        "y": 79
       }
     },
     {
@@ -1544,7 +1797,7 @@
         "h": 5,
         "w": 10,
         "x": 0,
-        "y": 75
+        "y": 83
       },
       "options": {
         "mode": "markdown",
@@ -1559,11 +1812,61 @@
         "h": 5,
         "w": 14,
         "x": 10,
-        "y": 80
+        "y": 88
       },
       "options": {
         "mode": "markdown",
         "content": "### Live capability state\n- Autotask search/read/notes: **verified live**\n- Datto EDR detection/quarantine detail: **verified live**\n- Datto alert resolve: **active / approval required**\n- Datto site-variable read: **active**\n- Datto site-variable create/update: **active / approval required**\n\nExecution counts, denies, and autonomous-run totals require audit-event metrics and should not be represented as live numbers until exporter wiring exists."
+      }
+    },
+    {
+      "type": "table",
+      "title": "Dashboard source query coverage (advisory)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jason-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "jason_grafana_panel_targets and on(job,instance) (jason_grafana_panel_coverage_available == 1) and on(job,instance) (up{job=\"jason-grafana-assurance\"} == 1) and on(job,instance) ((time() - timestamp(jason_grafana_panel_coverage_available)) < 60)",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "instance": true,
+              "job": true
+            },
+            "renameByName": {
+              "dashboard": "Dashboard",
+              "outcome": "Source query outcome",
+              "Value": "Targets"
+            }
+          }
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 93,
+        "w": 24,
+        "h": 12
+      },
+      "options": {
+        "showHeader": true
+      },
+      "description": "Source expressions tested against Prometheus; not authenticated Grafana rendering. Empty may mean no events, not an outage. Not checked, non-Prometheus, missing datasource, and invalid source are separate states.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
       }
     }
   ],
@@ -1585,5 +1888,6 @@
   "timezone": "browser",
   "title": "Jason Command Center",
   "uid": "jason-command-center",
-  "version": 7
+  "version": 7,
+  "description": "Operational telemetry from independently verified sources. Ticket panels show the last truly completed canonical scan; missing data is not zero. Advisory query coverage does not certify live panel rendering."
 }

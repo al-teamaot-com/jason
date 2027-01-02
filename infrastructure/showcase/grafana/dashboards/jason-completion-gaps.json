@@ -30,7 +30,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -61,7 +62,8 @@
         }
       ],
       "title": "Active Completion Gaps",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -71,7 +73,8 @@
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
-          "unit": "short"
+          "unit": "short",
+          "noValue": "Not verified"
         },
         "overrides": []
       },
@@ -102,7 +105,8 @@
         }
       ],
       "title": "Total Completion Gaps",
-      "type": "stat"
+      "type": "stat",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
     },
     {
       "datasource": {
@@ -157,7 +161,13 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
@@ -199,7 +209,13 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     },
     {
       "datasource": {
@@ -241,7 +257,13 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Not verified"
+        }
+      }
     }
   ],
   "refresh": "30s",
@@ -262,5 +284,6 @@
   "timezone": "browser",
   "title": "Why Jason Couldn't Complete Work",
   "uid": "jason-completion-gaps",
-  "version": 1
+  "version": 1,
+  "description": "Live telemetry source is not currently verified. Empty or unavailable data is not zero and must not be treated as an operational result."
 }

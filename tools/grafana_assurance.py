@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import math
+import re
+import signal
+import sys
+import time
 import os
 from pathlib import Path
 import subprocess
@@ -14,10 +20,20 @@ import tempfile
 from typing import Any, Mapping
 from urllib import parse, request
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from infrastructure.showcase.grafana_telemetry_policy import (
+    PANEL_STATES, manifest_digest, telemetry_policy,
+)
+
 
 PASS = "PASS"
 DRIFTED = "DRIFTED"
 NOT_PROVEN = "NOT_PROVEN"
+
+
+class AdvisoryDeadlineExceeded(Exception):
+    """Absolute advisory deadline; not a recoverable HTTP/read error."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,9 +52,14 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _http_json(url: str, *, headers: Mapping[str, str] | None = None, timeout: int = 10) -> Any:
+def _http_json(url: str, *, headers: Mapping[str, str] | None = None, timeout: int = 10, max_bytes=None) -> Any:
     req = request.Request(url, headers=dict(headers or {}))
     with request.urlopen(req, timeout=timeout) as response:
+        if max_bytes is not None:
+            data = response.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError("advisory response exceeds bound")
+            return json.loads(data)
         return json.load(response)
 
 
@@ -164,7 +185,7 @@ def mount_check(release_root: Path) -> Check:
     )
 
 
-def grafana_checks(manifest: Mapping[str, Any], grafana_url: str) -> list[Check]:
+def grafana_checks(manifest: Mapping[str, Any], grafana_url: str, *, datasource_inventory=None) -> list[Check]:
     checks: list[Check] = []
     try:
         headers = _grafana_headers()
@@ -173,6 +194,13 @@ def grafana_checks(manifest: Mapping[str, Any], grafana_url: str) -> list[Check]
         checks.append(Check("grafana-health", PASS if health_ok else DRIFTED, json.dumps(health, sort_keys=True)))
         datasources = _http_json(f"{grafana_url.rstrip('/')}/api/datasources", headers=headers)
         ds_by_uid = {item.get("uid"): item for item in datasources if isinstance(item, dict)}
+        if datasource_inventory is not None and isinstance(datasources, list):
+            # Only non-secret UID/type pairs from a coherent inventory. An
+            # unavailable inventory is not evidence of missing data sources.
+            pairs = [(item.get("uid"), item.get("type")) for item in datasources if isinstance(item, dict)]
+            if (len(pairs) == len(datasources) and all(isinstance(uid, str) and isinstance(kind, str)
+                    for uid, kind in pairs) and len({uid for uid, _ in pairs}) == len(pairs)):
+                datasource_inventory["types"] = dict(pairs)
         for required in manifest.get("required_datasources", []):
             uid = required.get("uid")
             actual = ds_by_uid.get(uid)
@@ -213,6 +241,161 @@ def metric_checks(manifest: Mapping[str, Any], prometheus_url: str) -> list[Chec
     return checks
 
 
+
+def _sample_outcome(payload):
+    if not isinstance(payload, dict) or payload.get("status") != "success" or payload.get("warnings"):
+        return "error"
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return "error"
+    result = data.get("result")
+    kind = data.get("resultType")
+    if not isinstance(result, list):
+        return "error"
+    if kind == "vector":
+        if not result:
+            return "empty"
+        samples = [row.get("value") if isinstance(row, dict) else None for row in result]
+    elif kind == "scalar":
+        samples = [result]
+    else:
+        return "error"
+    for sample in samples:
+        if not isinstance(sample, list) or len(sample) != 2:
+            return "error"
+        try:
+            if any(isinstance(x, bool) for x in sample):
+                return "error"
+            if not all(math.isfinite(float(x)) for x in sample):
+                return "nonfinite"
+        except (TypeError, ValueError, OverflowError):
+            return "error"
+    return "data"
+
+
+def _panel_targets(panels, *, depth=0):
+    if not isinstance(panels, list) or depth > 8:
+        raise ValueError("invalid dashboard panels")
+    for panel in panels:
+        if not isinstance(panel, dict):
+            raise ValueError("invalid dashboard panel")
+        targets = panel.get("targets", [])
+        if not isinstance(targets, list):
+            raise ValueError("invalid dashboard targets")
+        for target in targets:
+            if not isinstance(target, dict):
+                raise ValueError("invalid dashboard target")
+            if target.get("hide") is True:
+                continue
+            yield target, target.get("datasource", panel.get("datasource"))
+        yield from _panel_targets(panel.get("panels", []), depth=depth + 1)
+
+
+def panel_coverage(release_root, manifest, prometheus_url, datasource_inventory, *, source_revision):
+    """Bounded advisory inspection of provisioned source expressions only.
+
+    Never count sparse/empty event series as configuration drift. No provider
+    result values, labels, URLs or raw expressions are saved in this report.
+    """
+    policy = telemetry_policy(manifest)
+    deadline = time.monotonic() + policy["query_budget_seconds"]
+    cached = {}
+    dashboards = {}
+    root = (release_root / "infrastructure/showcase/grafana/dashboards").resolve()
+    declared = manifest.get("dashboards")
+    if not isinstance(declared, list) or not 1 <= len(declared) <= 64:
+        raise ValueError("invalid dashboard inventory")
+    # The existing five-minute timer advances the start position without any
+    # new scheduler/state, so slow early dashboards cannot permanently starve
+    # later dashboards under the bounded query budget.
+    rotation = int(time.time() // 300) % len(declared)
+    for entry in declared[rotation:] + declared[:rotation]:
+        uid = entry.get("uid")
+        if not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", uid) or uid in dashboards:
+            raise ValueError("invalid dashboard identity")
+        counts = dict.fromkeys(PANEL_STATES, 0)
+        dashboards[uid] = counts
+        try:
+            path = (release_root / entry["path"]).resolve(strict=True)
+            if path.parent != root or _sha256(path) != entry["sha256"]:
+                raise ValueError("dashboard source identity")
+            dashboard = json.loads(path.read_text(encoding="utf-8"))
+            if dashboard.get("uid") != uid or dashboard.get("title") != entry["title"]:
+                raise ValueError("dashboard identity")
+            targets = list(_panel_targets(dashboard.get("panels", [])))
+            if len(targets) > 1024:
+                raise ValueError("dashboard targets exceed bound")
+        except (OSError, KeyError, TypeError, ValueError):
+            counts["invalid_source"] = 1
+            continue
+        for target, datasource in targets:
+            ds = datasource if isinstance(datasource, dict) else {}
+            ds_type, ds_uid = ds.get("type"), ds.get("uid")
+            expr = target.get("expr")
+            if datasource_inventory is None:
+                outcome = "not_checked"
+            elif (not isinstance(ds_uid, str) or not isinstance(ds_type, str)
+                    or datasource_inventory.get(ds_uid) != ds_type):
+                outcome = "datasource_missing"
+            elif ds_type != "prometheus":
+                outcome = "non_prometheus"
+            elif ds_uid != "jason-prometheus" or not isinstance(expr, str) or not expr.strip():
+                outcome = "not_checked"
+            elif re.fullmatch(r"\s*vector\(\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*\)\s*", expr):
+                outcome = "constant"
+            elif ("jason_grafana_panel_targets" in expr or "jason_grafana_panel_coverage" in expr):
+                outcome = "not_checked"  # Never certify the previous advisory report using itself.
+            elif "$" in expr or len(expr) > 4096 or re.search(r"\bor\s+vector\(\s*0(?:\.0*)?\s*\)\s*$", expr):
+                outcome = "not_checked"
+            elif expr in cached:
+                outcome = cached[expr]
+            elif len(cached) >= policy["max_unique_queries"] or deadline <= time.monotonic():
+                outcome = "not_checked"
+            else:
+                seconds = min(2., deadline - time.monotonic())
+                if seconds <= 0:
+                    outcome = "not_checked"
+                else:
+                    query = parse.urlencode({"query": expr, "timeout": f"{max(1, int(seconds * 1000))}ms"})
+                    try:
+                        payload = _http_json(f"{prometheus_url.rstrip('/')}/api/v1/query?{query}",
+                                             timeout=seconds, max_bytes=4*1024*1024)
+                        outcome = _sample_outcome(payload)
+                    except AdvisoryDeadlineExceeded:
+                        raise
+                    except Exception:
+                        outcome = "error"
+                    cached[expr] = outcome
+            counts[outcome] += 1
+    return {"scope": "source_instant_query_advisory",
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "source_revision": source_revision,
+            "manifest_sha256": manifest_digest(manifest),
+            "dashboards": dashboards}
+
+
+
+@contextmanager
+def advisory_deadline(seconds):
+    """Hard wall-clock limit on the existing main-thread Linux checker.
+
+    A network read's socket timeout is not an absolute deadline. Do not allow
+    slow response headers/body or expensive parsing to hold the assurance
+    service open. The protected report has already been committed.
+    """
+    if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+        raise RuntimeError("an advisory deadline is already active")
+    def expired(_signum, _frame):
+        raise AdvisoryDeadlineExceeded("advisory query budget exceeded")
+    old = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
 def run(args: argparse.Namespace) -> int:
     release_root = args.release_root.resolve()
     manifest_path = args.manifest or release_root / "config/observability/grafana-dashboard-manifest.json"
@@ -220,7 +403,8 @@ def run(args: argparse.Namespace) -> int:
     checks: list[Check] = []
     checks.extend(file_checks(release_root, manifest))
     checks.append(mount_check(release_root))
-    checks.extend(grafana_checks(manifest, args.grafana_url))
+    datasource_inventory = {}
+    checks.extend(grafana_checks(manifest, args.grafana_url, datasource_inventory=datasource_inventory))
     checks.extend(metric_checks(manifest, args.prometheus_url))
     status = overall_status(checks)
     now = datetime.now(timezone.utc)
@@ -246,7 +430,18 @@ def run(args: argparse.Namespace) -> int:
             for c in checks
         ],
     }
+    # Publish protected configuration evidence first. A bounded advisory
+    # audit cannot delay or alter the existing breaker-relevant status.
     _atomic_json(args.output, report)
+    try:
+        with advisory_deadline(telemetry_policy(manifest)["query_budget_seconds"]):
+            report["panel_coverage"] = panel_coverage(release_root, manifest, args.prometheus_url,
+                                                      datasource_inventory.get("types"), source_revision=source_revision)
+            _atomic_json(args.output, report)
+    except Exception:
+        # The first report is still usable. Advisory coverage absent is
+        # explicitly NOT PROVEN and no fabricated panel counts are exported.
+        pass
     print(f"GRAFANA_ASSURANCE_STATUS={status}")
     print(f"GRAFANA_ASSURANCE_REPORT={args.output}")
     return 0 if status == PASS else 1 if status == DRIFTED else 2
