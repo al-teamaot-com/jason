@@ -54,6 +54,16 @@ NORMAL_PROFILE_FIELDS = (PROFILE_FIELDS - {"preserve_freeze"}) | {"preserve_rele
 # One typed, source-reviewed AOT mail-read configuration-only activation.
 # The mailbox addresses stay in the root-private profile; public Git stores
 # only their canonical SHA-256. All other profiles still require distinct images.
+AWS_INVOICE_PROFILE = "aws-invoice-summary-runtime-v1"
+AWS_INVOICE_FIELDS = NORMAL_MANIFEST_FIELDS | {"aws_admission_sha256", "aws_profile_sha256"}
+AWS_INVOICE_FILES = {
+    "implementation/connectors/aws/roles_anywhere_read.py",
+    "implementation/connectors/tests/test_aws_roles_anywhere_read.py",
+    "implementation/runtime_service/src/jason_runtime/aws_read_activation.py",
+    "implementation/runtime_service/src/jason_runtime/composition.py",
+    "implementation/runtime_service/src/jason_runtime/main.py",
+    "implementation/runtime_service/tests/test_aws_read_activation.py",
+}
 MAIL_PROFILE = "aot-mail-read-config-only-v1"
 MAIL_SOURCE = "config/aot-mail-read-activation.json"
 MAIL_TENANT = "f7054323-d52b-4863-8c2f-1898f0b6077c"
@@ -306,7 +316,8 @@ def proof_binding(m: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _scope(m: Mapping[str, Any]) -> dict[str, Any]:
-    fields = (MAIL_MANIFEST_FIELDS if m.get("profile") == MAIL_PROFILE
+    fields = (AWS_INVOICE_FIELDS if m.get("profile") == AWS_INVOICE_PROFILE
+              else MAIL_MANIFEST_FIELDS if m.get("profile") == MAIL_PROFILE
               else NORMAL_MANIFEST_FIELDS if m.get("schema_version") == "3.0"
               else MANIFEST_FIELDS)
     return {k: m[k] for k in fields - {"scope_sha256"}}
@@ -322,7 +333,8 @@ def _names(names: Any) -> tuple[str, ...]:
 
 
 def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    fields = (MAIL_MANIFEST_FIELDS if isinstance(manifest, Mapping) and manifest.get("profile") == MAIL_PROFILE
+    fields = (AWS_INVOICE_FIELDS if isinstance(manifest, Mapping) and manifest.get("profile") == AWS_INVOICE_PROFILE
+              else MAIL_MANIFEST_FIELDS if isinstance(manifest, Mapping) and manifest.get("profile") == MAIL_PROFILE
               else NORMAL_MANIFEST_FIELDS if isinstance(manifest, Mapping) and manifest.get("schema_version") == "3.0"
               else MANIFEST_FIELDS)
     _exact(manifest, fields, "COORDINATED_MANIFEST_SCHEMA")
@@ -340,6 +352,8 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         deny("COORDINATED_SAME_REVISION")
     if m["release_id"] != "release-" + m["candidate_sha"][:16]:
         deny("COORDINATED_RELEASE_ID")
+    if m["profile"] == AWS_INVOICE_PROFILE and m["schema_version"] != "3.0":
+        deny("AWS_INVOICE_RELEASE_VERSION")
     require_hash(m[binding_field(m)], "EXACT_RELEASE_POLICY_BINDING")
     require_hash(m["scope_sha256"], "SCOPE")
     projections = m["projections"]
@@ -384,7 +398,14 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     anchor = projections[m["targets"][0]["projection"]]
     if (m["candidate_sha"], m["rollback_sha"]) != (anchor["candidate_sha"], anchor["rollback_sha"]):
         deny("COORDINATED_SIGNED_ANCHOR")
-    if m["profile"] == MAIL_PROFILE:
+    if m["profile"] == AWS_INVOICE_PROFILE:
+        require_hash(m["aws_admission_sha256"], "AWS_ADMISSION")
+        require_hash(m["aws_profile_sha256"], "AWS_PROFILE")
+        if (m["standing_authority"] or m["targets"][0]["rollback_revision"] != m["rollback_sha"]
+                or names != ("jason-runtime",) or set(projections) != {"runtime"}
+                or anchor["changed_files"] != sorted(AWS_INVOICE_FILES)):
+            deny("AWS_INVOICE_RELEASE_SCOPE")
+    elif m["profile"] == MAIL_PROFILE:
         _mail_scope(m)
     elif m["profile"] == READER_PROFILE:
         require_reader_scope(m)
