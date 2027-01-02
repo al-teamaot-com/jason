@@ -17,6 +17,10 @@ class AwsService(str, Enum):
     RDS = 'rds'
     BACKUP = 'backup'
     SSM = 'ssm'
+    ROUTE53 = 'route53'
+    WORKSPACES = 'workspaces'
+    INVOICING = 'invoicing'
+    CLOUDWATCH = 'cloudwatch'
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +42,11 @@ _PROFILES = {
     AwsService.EC2: AwsServiceProfile(AwsService.EC2, True, ('DescribeInstances', 'DescribeVolumes', 'DescribeVpcs', 'DescribeSecurityGroups')),
     AwsService.S3: AwsServiceProfile(AwsService.S3, False, ('ListBuckets', 'GetBucketLocation', 'GetBucketVersioning', 'GetPublicAccessBlock')),
     AwsService.RDS: AwsServiceProfile(AwsService.RDS, True, ('DescribeDBInstances', 'DescribeDBClusters', 'DescribeDBSnapshots')),
-    AwsService.BACKUP: AwsServiceProfile(AwsService.BACKUP, True, ('ListBackupVaults', 'ListRecoveryPointsByBackupVault', 'ListBackupPlans')),
+    AwsService.BACKUP: AwsServiceProfile(AwsService.BACKUP, True, ('ListBackupVaults', 'ListRecoveryPointsByBackupVault', 'ListBackupPlans', 'ListBackupJobs')),
+    AwsService.ROUTE53: AwsServiceProfile(AwsService.ROUTE53, False, ('ListHostedZones', 'GetHostedZone', 'ListResourceRecordSets')),
+    AwsService.WORKSPACES: AwsServiceProfile(AwsService.WORKSPACES, True, ('DescribeWorkspaces',)),
+    AwsService.CLOUDWATCH: AwsServiceProfile(AwsService.CLOUDWATCH, True, ('DescribeAlarms',)),
+    AwsService.INVOICING: AwsServiceProfile(AwsService.INVOICING, False, ('ListInvoiceSummaries',)),
     AwsService.SSM: AwsServiceProfile(AwsService.SSM, True, ('DescribeInstanceInformation', 'ListComplianceItems', 'ListResourceComplianceSummaries')),
 }
 
