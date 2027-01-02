@@ -497,7 +497,7 @@ def fresh_installed_report(*, maintenance_scope=None):
     if maintenance_scope is not None:
         require_hash(maintenance_scope, "CONTROLLER_UPGRADE_SCOPE")
         command += ["--maintenance-scope", maintenance_scope]
-    result = subprocess.run(command, env={"PATH": "/usr/bin:/bin"},
+    result = subprocess.run(command, env={"PATH": "/usr/bin:/bin:/usr/sbin"},
                             check=True, capture_output=True, timeout=120)
     if len(result.stdout) > 4096:
         deny("CONTROLLER_UPGRADE_FRESH_READBACK")

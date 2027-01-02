@@ -249,7 +249,7 @@ def test_fresh_reader_uses_only_installed_fixed_entry_and_exact_scope(monkeypatc
     assert native.fresh_installed_report(maintenance_scope="1"*64) == {"status": "read"}
     assert calls[0][0] == ["/usr/bin/python3", "-I", "-B", str(native.VERIFY_ENTRY),
                           "--verify-installed", "--maintenance-scope", "1"*64]
-    assert calls[0][1]["env"] == {"PATH": "/usr/bin:/bin"}
+    assert calls[0][1]["env"] == {"PATH": "/usr/bin:/bin:/usr/sbin"}
     with pytest.raises(PermissionError):
         native.fresh_installed_report(maintenance_scope="/tmp/caller.json")
     assert len(calls) == 1
@@ -305,3 +305,15 @@ def test_supported_plan_selection_depends_only_on_fixed_source_and_installed_byt
     expected = "original" if changed == "legacy_host" else "fixed"
     assert native.make_supported_plan(plan.candidate_sha, plan.rollback_sha) == expected
     assert calls == [expected]
+
+
+def test_temporary_controller_sandbox_only_opens_missing_dependency_parent():
+    root = Path(__file__).resolve().parents[2]
+    example = root / "infrastructure/jason-owner-objective/current-mode/controller-maintenance.conf.example"
+    parent = host.INSTALL / Path(upgrade.DEPENDENCY_SOURCES["release_selection"]).parent
+    assert [line for line in example.read_text().splitlines() if line and not line.startswith("#")] == [
+        "[Service]",
+        f"ReadWritePaths={parent}",
+        f"ReadOnlyPaths={host.FILES['owner_proof']}",
+        f"ReadOnlyPaths={host.FILES['normal_owner_proof']}",
+    ]
