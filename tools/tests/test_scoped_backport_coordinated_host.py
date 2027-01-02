@@ -921,3 +921,112 @@ def test_local_reader_live_exact_flag_guard():
     changed["Config"]["Env"][1] = "JASON_CONVERSATION_EXPERIENCE_ENABLED=false"
     with pytest.raises(ScopedBackportDenied):
         check_reader_original_environment(changed)
+
+
+def invoice_scope():
+    m = manifest(("jason-runtime",))
+    m.update(schema_version="3.0", profile=co.AWS_INVOICE_PROFILE,
+             release_policy_sha256=m.pop("freeze_sha256"))
+    m["projections"]["runtime"] = m["projections"].pop("shared-core")
+    m["targets"][0]["projection"] = "runtime"
+    m["projections"]["runtime"]["changed_files"] = sorted(co.AWS_INVOICE_FILES)
+    # Synthetic Runtime billing_profile() with sha256(b"helper"), verified offline.
+    m["aws_profile_sha256"] = "d7a196d09f04471293d87e115be417f5bdd820b8efef99653c907e4573f43009"
+    prefix = "arn:aws:rolesanywhere:us-east-1:123456789012:"
+    raw = json.dumps(dict(
+        account_id="123456789012", role_arn="arn:aws:iam::123456789012:role/SyntheticRead",
+        profile_arn=prefix + "profile/22222222-2222-2222-2222-222222222222",
+        trust_anchor_arn=prefix + "trust-anchor/11111111-1111-1111-1111-111111111111",
+        session_name="7b", certificate_sha256="a"*64, helper_sha256=native.sha256(b"helper").hexdigest(),
+        client_id="client-synthetic", policy_id="synthetic-aws-profile", year=2025, month=7,
+        profile_sha256=m["aws_profile_sha256"], openbao_url="http://openbao:8200")).encode()
+    m["aws_admission_sha256"] = native.sha256(raw).hexdigest()
+    m["scope_sha256"] = digest(co._scope(m))
+    return m, raw
+
+
+@pytest.mark.parametrize("fault", ["scope", "standing", "write", "target", "paths", "legacy"])
+def test_invoice_scope_rejects_changes(fault):
+    m, _ = invoice_scope()
+    if fault == "scope":
+        m["aws_admission_sha256"] = "f"*64
+    if fault == "standing":
+        m["standing_authority"] = True
+    if fault == "write":
+        m["provider_writes_allowed"] = True
+    if fault == "target":
+        m["targets"][0]["name"] = "jason-mcp-pilot"
+    if fault == "paths":
+        m["projections"]["runtime"]["changed_files"].append("tools/other.py")
+    if fault == "legacy":
+        m["schema_version"] = "2.0"
+    if fault != "scope":
+        m["scope_sha256"] = digest(co._scope(m))
+    with pytest.raises(ScopedBackportDenied):
+        co.validate_manifest(m)
+
+
+@pytest.mark.parametrize("fault", ["none", "helper", "admission", "broker", "credential",
+                                   "parent", "already_mounted", "writable", "wrong_user",
+                                   "duplicate", "missing", "profile", "group"])
+def test_invoice_fixed_binds_and_native_arguments(monkeypatch, fault):
+    from types import SimpleNamespace
+    from tools.tests.test_scoped_backport_coordinated import normal_profile
+    m, raw = invoice_scope()
+    co.validate_profile(normal_profile(m), m)
+    item = container("jason-runtime", "old", "revision", "original")
+    binds = native.AWS_INVOICE_MOUNTS
+    def read(path, *, uid, mode, max_size):
+        assert uid == 0
+        if str(path) == binds[0][1]:
+            assert mode == 0o755
+            return b"changed" if fault == "helper" else b"helper"
+        assert str(path) == binds[1][1] and mode == 0o644
+        return b"changed" if fault == "admission" else raw
+    if fault in ("duplicate", "missing", "profile"):
+        if fault == "duplicate":
+            raw = b'{"month":7,' + raw[1:]
+        if fault == "missing":
+            raw = b'{}'
+        if fault == "profile":
+            m["aws_profile_sha256"] = "f"*64
+        m["aws_admission_sha256"] = native.sha256(raw).hexdigest()
+        m["scope_sha256"] = digest(co._scope(m))
+    if fault == "broker":
+        item["Config"]["Env"].append("JASON_OPENBAO_URL=https://wrong.invalid")
+    if fault == "wrong_user":
+        item["Config"]["User"] = "0"
+    if fault == "writable":
+        item["HostConfig"]["ReadonlyRootfs"] = False
+    if fault in ("parent", "already_mounted"):
+        item["Mounts"] = [dict(Source="/different", Destination="/etc" if fault == "parent"
+                               else binds[0][2], Type="bind", RW=False)]
+    def meta(path):
+        if str(path) in (binds[0][1], binds[1][1]):
+            return SimpleNamespace(st_gid=1000 if fault == "group" else 0)
+        assert str(path) in (binds[2][1], binds[3][1])
+        return SimpleNamespace(st_uid=0, st_gid=1000, st_nlink=1, st_size=40,
+                               st_mode=native.stat.S_IFREG | (0o640 if fault == "credential" else 0o440))
+    monkeypatch.setattr(native, "trusted_directory", lambda path: None)
+    monkeypatch.setattr(native, "exact_file", read)
+    monkeypatch.setattr(native, "required_container", lambda name: item)
+    host = host_fixture(monkeypatch, m)
+    with monkeypatch.context() as context:
+        context.setattr(Path, "lstat", meta)
+        if fault != "none":
+            with pytest.raises(ScopedBackportDenied):
+                native.aws_invoice_bindings(m, item)
+            return
+        host.activation_mounts = {"jason-runtime": native.aws_invoice_bindings(m, item)}
+        args = host._args(m, m["targets"][0])
+        assert [args[i+1] for i,v in enumerate(args) if v == "--add-readonly-bind"] == [
+            source + ":" + dest for _, source, dest, _ in binds]
+        assert len(binds) == 4 and all(b[3] is False for b in binds)
+        assert "--set-env" not in args
+        expected = native.config_fingerprint(item, extra_mounts=binds)
+        changed = deepcopy(item)
+        changed["Mounts"] = [dict(Type=t, Source=s, Destination=d, RW=w) for t,s,d,w in binds]
+        assert native.config_fingerprint(changed) == expected != native.config_fingerprint(item)
+        fault = "helper"
+        with pytest.raises(ScopedBackportDenied, match="HELPER_CHANGED"):
+            host._args(m, m["targets"][0])
