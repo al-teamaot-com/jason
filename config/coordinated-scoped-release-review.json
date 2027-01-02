@@ -1,8 +1,8 @@
 {
   "candidate_sha": "1f169c3dda98c6f05c5d50b9da42caaf79907f51",
-  "manifest_sha256": "ab6b2f76c109b3d1d5ff0a949896122eab0dbae64c9dddff2314f49d861ba378",
+  "manifest_sha256": "506b5848f106dea141f780cec2e8655cd5fdd0d457201113edb66237d78093e6",
   "production_authority": false,
   "profile": "aws-billing-runtime-dormant-v1",
   "schema_version": "3.0",
-  "scope_sha256": "bd84999e28f5544d55d8ec26047803e1e63e859834abfb509c6f649417db18ab"
+  "scope_sha256": "33fa2ed940b283721afbbd5acbedf0a6541ad5bf9374a91b5c423f5a7b448ae9"
 }
