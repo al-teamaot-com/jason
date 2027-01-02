@@ -8,10 +8,12 @@ import logging
 import os
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from functools import lru_cache
+from threading import BoundedSemaphore
 from typing import Any, Mapping
 from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
@@ -293,6 +295,11 @@ class EntraTokenVerifier(TokenVerifier):
     """Validate AOT Entra access tokens for the Jason MCP resource."""
 
     def __init__(self) -> None:
+        # A cache miss can block on network I/O. Allow a second verification
+        # without exhausting the event loop's shared workers during a burst.
+        workers = 2
+        self._verification_pool = ThreadPoolExecutor(max_workers=workers)
+        self._verification_slots = BoundedSemaphore(workers)
         self._jwks = PyJWKClient(
             JASON_ENTRA_JWKS_URL,
             cache_keys=True,
@@ -313,7 +320,17 @@ class EntraTokenVerifier(TokenVerifier):
         )
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        claims = self.verify_signed_claims(token)
+        # Reject overload before submitting. A disconnected caller must not
+        # free a slot while its lookup is still running or waiting to start.
+        if not self._verification_slots.acquire(blocking=False):
+            return None
+        try:
+            work = self._verification_pool.submit(self.verify_signed_claims, token)
+        except RuntimeError:
+            self._verification_slots.release()
+            return None
+        work.add_done_callback(lambda _: self._verification_slots.release())
+        claims = await asyncio.shield(asyncio.wrap_future(work))
         if claims is None:
             return None
         tenant_id = str(
