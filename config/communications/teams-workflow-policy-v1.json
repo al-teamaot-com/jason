@@ -58,6 +58,10 @@
     "approval_replaced": {
       "title": "Approval link replaced",
       "message": "This approval link is no longer active. Use the latest request when it arrives."
+    },
+    "accounting.missing_documents": {
+      "title": "Missing accounting documents",
+      "message": "Please provide the listed statements so we can finish reconciliation."
     }
   },
   "templates": [
