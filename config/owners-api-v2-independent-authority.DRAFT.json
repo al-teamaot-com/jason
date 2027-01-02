@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "policy_id": "aot-owners-api-v2-independent-v1",
+  "mode": "disabled",
+  "organization_id": "aot",
+  "microsoft_tenant_id": "f7054323-d52b-4863-8c2f-1898f0b6077c",
+  "owner_group_name": "AOT_Jason_Owners",
+  "owner_group_object_id": "214d9ad6-848c-46e4-8e9e-4e2e0a625f02",
+  "max_session_seconds": 3600,
+  "oauth_client_id": "",
+  "approval_reference": "",
+  "amendment_sha256": ""
+}
