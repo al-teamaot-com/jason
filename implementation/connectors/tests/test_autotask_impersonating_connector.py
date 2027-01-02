@@ -459,3 +459,25 @@ def test_inactive_resource_is_not_accepted_as_requester_identity() -> None:
         connector.execute(_request())
 
     assert len(transport.requests) == 2
+
+@pytest.mark.parametrize("status", [None, "false", "true", 2, -1])
+def test_unknown_resource_active_status_fails_closed(status) -> None:
+    resource = {"id": 77, "email": "al@example.com"}
+    if status is not None:
+        resource["isActive"] = status
+    transport = _Transport([resource])
+    connector = AutotaskImpersonatingConnector(
+        secrets=_Secrets(), transport=transport, audit=_Audit(), bindings=_Bindings(),
+    )
+    with pytest.raises(PermissionError, match="AUTOTASK_REQUESTER_RESOURCE_NOT_UNIQUE"):
+        connector.execute(_request())
+    assert not any(r["url"].endswith("/V1.0/Tickets/query") for r in transport.requests)
+
+@pytest.mark.parametrize("status", [True, 1])
+def test_positive_resource_active_status_remains_accepted(status) -> None:
+    transport = _Transport([{"id": 77, "email": "al@example.com", "isActive": status}])
+    connector = AutotaskImpersonatingConnector(
+        secrets=_Secrets(), transport=transport, audit=_Audit(), bindings=_Bindings(),
+    )
+    assert connector.execute(_request()).data["item"]["id"] == 12345
+    assert transport.requests[-1]["headers"]["ImpersonationResourceId"] == "77"

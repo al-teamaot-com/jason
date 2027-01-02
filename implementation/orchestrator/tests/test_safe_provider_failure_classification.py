@@ -5,6 +5,7 @@ import pytest
 from connectors.core.contracts import (
     ConnectorCredentialUnavailableError,
     ConnectorTransportError,
+    RequesterAuthorizationUnproven,
 )
 from connectors.core.openbao_secrets import (
     OpenBaoAuthenticationError,
@@ -82,6 +83,10 @@ def _request():
 @pytest.mark.parametrize(
     ("error", "expected_code"),
     (
+        (
+            RequesterAuthorizationUnproven("sensitive authorization details"),
+            "REQUESTER_AUTHORIZATION_UNPROVEN",
+        ),
         (
             ConnectorCredentialUnavailableError("RoleID file is unavailable."),
             "CONNECTOR_CREDENTIAL_UNAVAILABLE",
