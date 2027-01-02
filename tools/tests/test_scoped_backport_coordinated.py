@@ -485,3 +485,72 @@ def test_real_git_admission_preserves_docs_but_rejects_shared_dependency_edits(t
     with pytest.raises(ScopedBackportDenied, match="REVIEWED_SOURCE_CHANGED_ON_MAIN"):
         co.source_admission(tmp_path, m, profile(m))
     assert json.dumps(m, sort_keys=True) == original_manifest
+
+
+def local_reader_manifest():
+    m = normal_manifest()
+    m["profile"] = co.READER_PROFILE
+    m["reviewed_feature_sha"] = co.READER_FEATURES[-1]
+    m["rollback_sha"] = co.READER_ROLLBACK
+    projection = next(iter(m["projections"].values()))
+    projection["rollback_sha"] = co.READER_ROLLBACK
+    projection["changed_files"] = sorted(co.READER_CHANGED_PATHS)
+    m["targets"] = m["targets"][:1]
+    m["targets"][0]["rollback_revision"] = co.READER_ROLLBACK
+    m["protected_services"] = sorted(set(co.ALWAYS_PROTECTED) | set(co.TARGET_ORDER[1:]))
+    m["scope_sha256"] = digest(co._scope(m))
+    return m
+
+
+def test_local_reader_only_exact_runtime_environment():
+    m = local_reader_manifest()
+    assert co.validate_manifest(m) == m
+    assert co.reader_environment(m) == {"jason-runtime": {"JASON_UNIVERSAL_QUERY_ENABLED": "true"}}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("standing_authority", True), ("provider_writes_allowed", True),
+    ("schema_version", "2.0"), ("rollback_sha", "a"*40),
+    ("reviewed_feature_sha", "b"*40),
+])
+def test_local_reader_scope_denies_changes(field, value):
+    m = local_reader_manifest()
+    m[field] = value
+    with pytest.raises(ScopedBackportDenied):
+        co.require_reader_scope(m)
+
+
+def test_local_reader_scope_rejects_extra_target_and_path():
+    m = local_reader_manifest()
+    p = next(iter(m["projections"].values()))
+    p["changed_files"].append("tools/unreviewed.py")
+    with pytest.raises(ScopedBackportDenied):
+        co.require_reader_scope(m)
+    m = local_reader_manifest()
+    m["targets"].append(dict(m["targets"][0], name="jason-mcp-pilot"))
+    with pytest.raises(ScopedBackportDenied):
+        co.require_reader_scope(m)
+
+
+def test_local_reader_source_rejects_unmerged_feature(monkeypatch):
+    m = local_reader_manifest()
+    monkeypatch.setattr(co, "_ancestor", lambda repo, feature, main: feature != co.READER_FEATURES[0])
+    with pytest.raises(ScopedBackportDenied, match="LOCAL_READER_REVIEWED_FEATURE_NOT_PROTECTED"):
+        co.require_reader_source(Path("/not-used"), m)
+
+
+def test_local_reader_source_rejects_wrong_tree(monkeypatch):
+    m = local_reader_manifest()
+    monkeypatch.setattr(co, "_ancestor", lambda *_: True)
+    monkeypatch.setattr(co, "_git", lambda *_: b"b"*40)
+    with pytest.raises(ScopedBackportDenied, match="LOCAL_READER_SOURCE_TREE"):
+        co.require_reader_source(Path("/not-used"), m)
+
+
+def test_local_reader_source_rejects_wrong_patch(monkeypatch):
+    m = local_reader_manifest()
+    monkeypatch.setattr(co, "_ancestor", lambda *_: True)
+    monkeypatch.setattr(co, "_git", lambda repo, operation, *args:
+                        co.READER_TREE.encode() if operation == "rev-parse" else b"wrong patch")
+    with pytest.raises(ScopedBackportDenied, match="LOCAL_READER_SOURCE_PATCH"):
+        co.require_reader_source(Path("/not-used"), m)

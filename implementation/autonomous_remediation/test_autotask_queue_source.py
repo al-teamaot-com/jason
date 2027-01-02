@@ -82,6 +82,17 @@ def test_live_metadata_drives_queue_ids_and_priority_order():
     assert by_id["20"].source_queue == "Help Desk I"
 
 
+def test_status_label_resolution_uses_verified_active_metadata_and_rejects_unknown():
+    reads = Reads()
+    source = AutotaskQueueSource(reads=reads, config=config())
+    assert source.resolve_status_label(8) == "In Progress"
+    assert source.resolve_status_label("99") == "Complete"
+    assert source.resolve_status_label(999) is None
+    assert source.resolve_status_label(True) is None
+    assert source.resolve_status_label(-1) is None
+    assert [cap for cap, _ in reads.calls].count("service.entity.fields.describe") == 1
+
+
 def test_signed_ticket_sources_do_not_abort_discovery_or_bypass_exclusions():
     class SignedSourceReads(Reads):
         def execute(self, capability, arguments):

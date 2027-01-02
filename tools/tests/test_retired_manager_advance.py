@@ -727,3 +727,126 @@ def test_signed_controller_resume_rechecks_unchanged_unit_health(monkeypatch):
         ("start",native.TIMERS[1])
     ]
     assert len(healthy_calls)==2
+
+
+def _advance_recovery_source_fixture():
+    """Exact source closure fixture; no live CI, provider or Root access."""
+    candidate = "a" * 40
+    names = native.RETIRED_MANAGER_ADVANCE_SOURCES
+    files = {name: b"synthetic reviewed bytes" for name in names}
+    files["tools/pmv4_e_engineering_manager_install.py"] = Path(native.__file__).read_bytes()
+
+    def git(repo, *args):
+        assert repo == native.REPO
+        replies = {
+            ("rev-parse", "HEAD"): candidate.encode(),
+            ("status", "--porcelain", "--untracked-files=all"): b"",
+            ("remote", "get-url", "origin"): b"https://github.com/al-teamaot-com/jason.git",
+            ("rev-parse", "--is-shallow-repository"): b"false",
+        }
+        if args in replies:
+            return replies[args]
+        assert len(args) == 2 and args[0] == "show" and args[1].startswith(candidate + ":")
+        return files[args[1].split(":", 1)[1]]
+
+    def read(path, uid, **kwargs):
+        assert uid == 1000 and kwargs == {"source": True}
+        return files[str(path.relative_to(native.REPO))]
+
+    return candidate, names, files, {"git": git, "read": read}
+
+
+def test_exact_advance_recovery_source_profile():
+    candidate, names, files, ports = _advance_recovery_source_fixture()
+    assert native.source_review(candidate, ports, recovery=True, source_files=names,
+                                operation_profile="retired-manager-advance-v2") == files
+
+
+@pytest.mark.parametrize("kind", ["missing_source", "foreign_profile", "retention_recovery", "supporting_file"])
+def test_advance_source_recovery_does_not_admit_other_profiles(kind):
+    candidate, names, _, ports = _advance_recovery_source_fixture()
+    kwargs = dict(recovery=True, source_files=names, operation_profile="retired-manager-advance-v2")
+    if kind == "missing_source":
+        kwargs["source_files"] = names - {"tools/scoped_backport_coordinated.py"}
+    elif kind == "foreign_profile":
+        kwargs["operation_profile"] = "unknown-advance"
+    elif kind == "retention_recovery":
+        kwargs.update(source_files=native.RETENTION_SOURCE_FILES, operation_profile="rollback-retention-v1")
+    else:
+        kwargs["supporting_files"] = frozenset({"docs/foreign.md"})
+    with pytest.raises(PermissionError, match="RETENTION_SOURCE_PROFILE"):
+        native.source_review(candidate, ports, **kwargs)
+
+
+def test_advance_recovery_still_requires_exact_checked_out_bytes():
+    candidate, names, _, ports = _advance_recovery_source_fixture()
+    read = ports["read"]
+    ports["read"] = lambda path, uid, **kw: (
+        b"changed" if path.name == "scoped_backport_coordinated.py" else read(path, uid, **kw))
+    with pytest.raises(PermissionError, match="SOURCE_BYTES_CHANGED"):
+        native.source_review(candidate, ports, recovery=True, source_files=names,
+                             operation_profile="retired-manager-advance-v2")
+
+
+def test_recover_cli_dispatches_exact_existing_advance_after_source_review(monkeypatch, capsys):
+    import os
+    import sys
+    candidate, _, files, ports = _advance_recovery_source_fixture()
+    events = []
+    monkeypatch.setattr(native, "native", lambda: ({"synthetic": True}, ports))
+    original_lexists = os.path.lexists
+    monkeypatch.setattr(native.os.path, "lexists", lambda path:
+                       True if path == native.RETIRED_MANAGER_REFRESH else original_lexists(path))
+
+    class Advance:
+        def __init__(self, source, n, p, code):
+            assert source == candidate and n == {"synthetic": True} and p is ports and code == files
+            events.append("reviewed")
+        def recover(self):
+            events.append("retained_recover")
+            return {"status": "synthetic_existing_recovery"}
+
+    monkeypatch.setattr(native, "RetiredManagerAdvance", Advance)
+    monkeypatch.setattr(native, "RetiredManagerRefresh",
+                        lambda *_: pytest.fail("first-refresh path must not run"))
+    monkeypatch.setattr(sys, "argv", ["installer", "--candidate", candidate,
+                                     "--retired-manager-refresh", "--recover"])
+    native.main()
+    assert events == ["reviewed", "retained_recover"]
+    assert json.loads(capsys.readouterr().out) == {"status": "synthetic_existing_recovery"}
+
+
+@pytest.mark.parametrize("terminal", ["result.json", "rollback.json"])
+def test_advance_recovery_still_rejects_existing_terminal_receipt(tmp_path, terminal):
+    # Exercise the actual inherited rollback guard with an otherwise exact
+    # retained Owner/source binding. No host lock, service or image operation
+    # may be reached once a terminal result/rollback already exists.
+    candidate = "a" * 40
+    owner = "d71192cf-87e3-40ac-b8a5-9006c8126644"
+    obj = native.RetiredManagerAdvance.__new__(native.RetiredManagerAdvance)
+    obj.candidate = candidate
+    obj.directory = tmp_path
+    obj.receipt_path = tmp_path / "accepted.json"
+    obj.code = {native.OWNER_PROFILE_SOURCE: b"synthetic exact reviewed owner policy"}
+    obj.required_owner_oid = lambda: owner
+    target = tmp_path / "existing-target"
+    obj.targets = lambda: {target}
+    scope = {
+        "policy": {"candidate_sha": candidate},
+        "required_owner_oid": owner,
+        "owner_policy_sha256": native.digest(obj.code[native.OWNER_PROFILE_SOURCE]),
+        "source_sha256": {k: native.digest(v) for k, v in obj.code.items()},
+        "installation_targets": [str(target), str(obj.receipt_path)],
+    }
+    record = {
+        "schema_version": "1.0", "action": native.RETIRED_MANAGER_REFRESH_ACTION,
+        "scope": scope, "scope_sha256": native.digest(native.canon(scope)),
+        "owner_oid": owner, "approved_at": "2027-01-01T00:00:00+00:00",
+        "before_images": {}, "after_images": {},
+    }
+    obj.p = {"read": lambda path, *_: native.canon(record)
+             if path == obj.directory / "approval.json" else pytest.fail("unexpected recovery read")}
+    obj.n = {"locks": lambda: pytest.fail("terminal attempt must not acquire mutation locks")}
+    (tmp_path / terminal).write_bytes(b"synthetic retained terminal")
+    with pytest.raises(PermissionError, match="RETIRED_MANAGER_COMPLETED_ATTEMPT_NOT_RECOVERABLE"):
+        obj.recover()

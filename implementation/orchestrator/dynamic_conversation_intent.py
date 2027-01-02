@@ -45,6 +45,7 @@ class GroundedConversationIntentBuilder:
     """Convert a validated dynamic plan into existing governed intent contracts."""
 
     client: StructuredIntentBindingClient
+    single_selector: bool = False
 
     def build(
         self,
@@ -159,7 +160,8 @@ class GroundedConversationIntentBuilder:
         proposal = self.client.complete(
             system=_BINDING_INSTRUCTIONS,
             user=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            schema=_binding_schema(selector_keys, tuple(item["source_id"] for item in entity_sources)),
+            schema=_binding_schema(selector_keys, tuple(item["source_id"] for item in entity_sources),
+                                   single_selector=self.single_selector),
             max_output_tokens=384,
         )
         arguments = _validate_and_dereference(
@@ -188,7 +190,9 @@ class GroundedConversationIntentBuilder:
 _BINDING_INSTRUCTIONS = """You are Jason's bounded argument grounding step. Bind a selected governed capability using only the argument names supplied for that capability and values grounded in the current human message or verified conversation entities. There are no hidden field mappings, synonym tables, or provider-specific rules. Choose argument names by reasoning from the capability description/schema and source meaning. For a verified entity source, return its source_id; deterministic code will dereference the actual value. For a literal source, copy an exact contiguous substring from the human message. Never invent, normalize, expand, infer, or transform identifiers or values. Omit bindings that are not necessary. If the available grounded sources cannot safely satisfy a required selector, return no binding rather than guessing. Return only the structured object required by the schema."""
 
 
-def _binding_schema(selector_keys: tuple[str, ...], source_ids: tuple[str, ...]) -> Mapping[str, Any]:
+def _binding_schema(selector_keys: tuple[str, ...], source_ids: tuple[str, ...], *,
+                    single_selector: bool = False) -> Mapping[str, Any]:
+    literal_only = single_selector and not source_ids
     source_id_schema: dict[str, Any] = {"type": ["string", "null"]}
     if source_ids:
         source_id_schema["enum"] = [*source_ids, None]
@@ -201,15 +205,15 @@ def _binding_schema(selector_keys: tuple[str, ...], source_ids: tuple[str, ...])
         "properties": {
             "bindings": {
                 "type": "array",
-                "maxItems": _MAX_BINDINGS,
+                "maxItems": 1 if single_selector else _MAX_BINDINGS,
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
                     "required": ["argument", "source_type", "source_id", "literal"],
                     "properties": {
                         "argument": {"type": "string", "enum": list(selector_keys)},
-                        "source_type": {"type": "string", "enum": ["entity", "literal"]},
-                        "source_id": source_id_schema,
+                        "source_type": {"type": "string", "enum": ["literal"] if literal_only else ["entity", "literal"]},
+                        "source_id": {"type": "null"} if literal_only else source_id_schema,
                         "literal": {"type": ["string", "null"], "maxLength": _MAX_LITERAL_CHARS},
                     },
                 },

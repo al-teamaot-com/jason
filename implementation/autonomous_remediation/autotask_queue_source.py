@@ -288,6 +288,17 @@ class AutotaskQueueSource:
             source_labels[value] = label if value not in source_labels else ""
         self._ticket_source_labels_by_id = source_labels
 
+    def resolve_status_label(self, value: Any) -> str | None:
+        """Resolve a provider-native status ID using verified active metadata."""
+        if isinstance(value, bool):
+            return None
+        try:
+            ident = self._positive_int(value, "status id")
+        except (ValueError, TypeError):
+            return None
+        self._ensure_metadata()
+        return (self._status_labels_by_id or {}).get(ident)
+
     def _ticket_source_label(self, value: Any) -> str:
         """Expose only a unique active provider source label to registered bindings."""
         try:

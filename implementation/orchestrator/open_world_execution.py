@@ -103,6 +103,15 @@ class OpenWorldExecutionCoordinator:
             )
             datasets.append(dataset)
             coverage.append(dataset.coverage_complete)
+            if source.collection_only and dataset.coverage_complete is not True:
+                return OpenWorldExecutionResult(
+                    query_result=GovernedQueryResult(
+                        columns=("count",), rows=(), source_aliases=(source.alias,),
+                        evidence_references=(),
+                    ),
+                    orchestrations=tuple(orchestrations),
+                    coverage_complete=dataset.coverage_complete,
+                )
 
         result = self.query_engine.execute(
             plan=plan.relational_plan,

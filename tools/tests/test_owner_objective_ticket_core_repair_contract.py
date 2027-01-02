@@ -222,8 +222,8 @@ def test_repair_plan_fails_closed(change):
     with pytest.raises(PermissionError):native.repair_build_plan(**args)
 
 
-def signed_repair(case,tmp_path):
-    plan=native.repair_build_plan(**repair_args());prof=native.repair_profile(plan)
+def signed_repair(case,tmp_path,plan=None):
+    plan=plan or native.repair_build_plan(**repair_args());prof=native.repair_profile(plan)
     original,envelope,sign,verifier=case; material=deepcopy(original["material"])
     material["requests"]=[{**material["requests"][0],**prof.expected_steps()[0],"principal_id":native.p.SERVICE}]
     material["scope"].update(policy_digest=prof.policy_digest,allowed_capabilities=[native.CONTRACT[0]],
@@ -555,3 +555,374 @@ def test_v2_scope_preserves_native_action_and_v1_recovery():
     old=native.repair_build_plan(**repair_args())
     assert old.scope()["release_kind"]==c.PROFILE
     assert native.repair_profile(old).sha256!=profile.sha256
+
+
+def lowdisk_offer():
+    value=offer()
+    paths=native.REPAIR_LOWDISK_PATHS
+    before={path:("old:"+path).encode() for path in paths}
+    after={path:("new:"+path).encode() for path in paths}
+    value.update(profile=native.REPAIR_LOWDISK_PROFILE,rollback_sha=native.REPAIR_LOWDISK_ROLLBACK,
+        reviewed_feature_sha=native.REPAIR_LOWDISK_FEATURE,
+        patch_sha256=native.REPAIR_LOWDISK_PATCH,feature_patch_sha256=native.REPAIR_LOWDISK_FEATURE_PATCH,
+        files={path:dict(before_sha256=c.digest(before[path]),after_sha256=c.digest(after[path]),
+                         uid=0,gid=1000,mode=0o644) for path in paths},
+        original_directories={path:dict(uid=0,gid=1000,mode=0o755)
+                              for path in native.repair_artifact_parent_paths(paths)})
+    return value,before,after
+
+
+def test_lowdisk_scope_exact_five_files_single_layer_and_old_profiles_unchanged():
+    v,before,after=lowdisk_offer()
+    profile=v["profile"]
+    assert native.repair_artifact_paths(profile)==(
+        c.SOURCE,c.TEST,native.REPAIR_ARTIFACT_WORKER_PATHS[0],
+        "implementation/runtime_service/src/jason_runtime/low_disk_analysis.py",
+        native.REPAIR_ARTIFACT_WORKER_PATHS[1])
+    verified=c.check_source_files(before,after,v["files"],profile=profile)
+    out=BytesIO()
+    with tarfile.open(fileobj=out,mode="w",format=tarfile.USTAR_FORMAT) as tar:
+        for name,row in v["original_directories"].items():
+            info=tarfile.TarInfo(name);info.type=tarfile.DIRTYPE
+            info.uid,info.gid,info.mode=row["uid"],row["gid"],row["mode"];tar.addfile(info)
+        for name,raw in after.items():
+            info=tarfile.TarInfo("app/"+name);info.uid=0;info.gid=1000;info.mode=0o644
+            info.size=len(raw);tar.addfile(info,BytesIO(raw))
+    raw=out.getvalue();v["layer_diff_id"]="sha256:"+c.digest(raw)
+    assert c.validate_offer(v)==v
+    assert c.verify_layer(raw,layer_diff_id=v["layer_diff_id"],files=verified,
+                          original_directories=v["original_directories"],profile=profile)=={
+        name:c.digest(blob) for name,blob in after.items()}
+    for old in (c.PROFILE,native.REPAIR_ARTIFACT_V2_PROFILE):
+        with pytest.raises(PermissionError):
+            c.check_source_files(before,after,v["files"],profile=old)
+        with pytest.raises(PermissionError):
+            c.verify_layer(raw,layer_diff_id=v["layer_diff_id"],files=verified,
+                           original_directories=v["original_directories"],profile=old)
+    assert c.validate_offer(offer())==offer()
+    assert c.validate_offer(v2_offer()[0])==v2_offer()[0]
+
+
+@pytest.mark.parametrize("fault",["profile","rollback","feature","patch","feature_patch","missing","extra","v2_field","mode"])
+def test_lowdisk_offer_rejects_other_or_broader_historical_projection(fault):
+    v,_,_=lowdisk_offer()
+    if fault=="profile":v["profile"]="caller-defined"
+    elif fault=="rollback":v["rollback_sha"]="a"*40
+    elif fault=="feature":v["reviewed_feature_sha"]="a"*40
+    elif fault=="patch":v["patch_sha256"]="a"*64
+    elif fault=="feature_patch":v["feature_patch_sha256"]="a"*64
+    elif fault=="missing":v["files"].pop(native.REPAIR_LOWDISK_PATHS[3])
+    elif fault=="extra":v["files"]["config/authority.json"]=deepcopy(v["files"][c.SOURCE])
+    elif fault=="v2_field":v["queue_projection_sha"]="a"*40
+    elif fault=="mode":v["files"][native.REPAIR_LOWDISK_PATHS[3]]["mode"]=0o777
+    with pytest.raises(PermissionError):
+        c.validate_offer(v)
+
+
+def lowdisk_git_case(tmp_path,monkeypatch):
+    """Real disposable Git parent/patch/tree validation, exact pins replaced only in fixture."""
+    import subprocess,json
+    repo=tmp_path/"repo";repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],stderr=subprocess.PIPE)
+    git("init","-q");git("config","user.name","Synthetic Test");git("config","user.email","test@example.invalid")
+    def write(path,text):
+        file=repo/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(text)
+    def commit(message):
+        git("add",".");git("commit","-q","-m",message)
+        return git("rev-parse","HEAD").decode().strip()
+    def digest(old,new):
+        return c.digest(git("diff","--binary","--full-index",old,new))
+    for path in native.REPAIR_LOWDISK_PATHS:write(path,"legacy\n")
+    rollback=commit("legacy exact Core")
+    git("checkout","-qb","prep/lowdisk-test")
+    for path in native.REPAIR_LOWDISK_PATHS:write(path,"fixed\n")
+    candidate=commit("exact projected legacy repair")
+    candidate_tree=git("rev-parse",candidate+"^{tree}").decode().strip()
+    git("checkout","-qb","feature",rollback)
+    for path in native.REPAIR_LOWDISK_PATHS:write(path,"fixed\n")
+    parent1=commit("reviewed source feature")
+    git("checkout","-qb","protected-baseline",rollback)
+    write("new-protected-only.txt","unrelated protected state\n")
+    parent2=commit("newer protected source")
+    git("checkout","-q","feature");git("merge","--no-ff","-m","merge protected baseline",parent2)
+    feature=git("rev-parse","HEAD").decode().strip()
+    for key,value in (
+        ("REPAIR_LOWDISK_ROLLBACK",rollback),("REPAIR_LOWDISK_FEATURE",feature),
+        ("REPAIR_LOWDISK_FEATURE_PARENT1",parent1),("REPAIR_LOWDISK_FEATURE_PARENT2",parent2),
+        ("REPAIR_LOWDISK_TREE",candidate_tree),("REPAIR_LOWDISK_PATCH",digest(rollback,candidate)),
+        ("REPAIR_LOWDISK_FEATURE_PATCH",digest(parent2,feature))):
+        monkeypatch.setattr(native,key,value)
+    value,_,_=lowdisk_offer()
+    value.update(candidate_sha=candidate,projection_ref="refs/heads/prep/lowdisk-test")
+    for path,row in value["files"].items():
+        row.update(before_sha256=c.digest(git("show",rollback+":"+path)),
+                   after_sha256=c.digest(git("show",candidate+":"+path)))
+    git("checkout","-qb","main",feature)
+    def review(v):
+        write(native.REPAIR_LOWDISK_REVIEW,json.dumps(native.repair_lowdisk_fingerprint(v),sort_keys=True)+"\n")
+        return commit("protected exact review")
+    reviewed=review(value);git("remote","add","origin",str(repo))
+    return value,reviewed,git,review
+
+
+def test_lowdisk_proof_uses_exact_second_parent_and_projected_tree(tmp_path,monkeypatch):
+    v,reviewed,git,_=lowdisk_git_case(tmp_path,monkeypatch)
+    assert native.repair_lowdisk_source_proof(git,v,reviewed)==v["files"]
+    assert native.repair_lowdisk_fingerprint(v)["candidate_tree"]==native.REPAIR_LOWDISK_TREE
+    assert git("diff","--name-only",native.REPAIR_LOWDISK_FEATURE_PARENT1,native.REPAIR_LOWDISK_FEATURE).decode().splitlines()==["new-protected-only.txt"]
+
+
+@pytest.mark.parametrize("fault",["unreviewed_offer","wrong_parent","wrong_tree","wrong_feature_parents","moved_ref",
+                                  "wrong_blob","feature_not_ancestor","wrong_patch_digest","wrong_changed_lines"])
+def test_lowdisk_proof_rejects_substituted_exact_material(tmp_path,monkeypatch,fault):
+    import subprocess
+    v,reviewed,git,review=lowdisk_git_case(tmp_path,monkeypatch)
+    if fault=="unreviewed_offer":
+        v["candidate_image"]="sha256:"+"d"*64
+    elif fault=="wrong_parent":
+        tree=git("rev-parse",v["candidate_sha"]+"^{tree}").decode().strip()
+        v["candidate_sha"]=git("commit-tree",tree,"-p",native.REPAIR_LOWDISK_FEATURE_PARENT2,
+                               "-m","wrong parent same tree").decode().strip()
+        git("branch","-f","prep/lowdisk-test",v["candidate_sha"]);reviewed=review(v)
+    elif fault=="wrong_tree":
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_TREE","a"*40);reviewed=review(v)
+    elif fault=="wrong_feature_parents":
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_FEATURE_PARENT2",native.REPAIR_LOWDISK_FEATURE_PARENT1);reviewed=review(v)
+    elif fault=="moved_ref":
+        git("branch","-f","prep/lowdisk-test",v["rollback_sha"])
+    elif fault=="wrong_blob":
+        v["files"][c.SOURCE]["after_sha256"]="a"*64;reviewed=review(v)
+    elif fault=="feature_not_ancestor":
+        git("checkout","-qb","not-merged",native.REPAIR_LOWDISK_FEATURE_PARENT2)
+        reviewed=review(v)
+    elif fault=="wrong_patch_digest":
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_PATCH","a"*64);v["patch_sha256"]="a"*64;reviewed=review(v)
+    else:
+        # Simulate a different patch review of the same exact feature parent.
+        # Keep hashed inputs and all identities coherent except edit parity.
+        old=git
+        def git(*args):
+            raw=old(*args)
+            if args==("diff","--binary","--full-index",native.REPAIR_LOWDISK_FEATURE_PARENT2,native.REPAIR_LOWDISK_FEATURE):
+                return raw.replace(b"+fixed",b"+evil!")
+            return raw
+        changed=git("diff","--binary","--full-index",native.REPAIR_LOWDISK_FEATURE_PARENT2,native.REPAIR_LOWDISK_FEATURE)
+        digest=c.digest(changed)
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_FEATURE_PATCH",digest);v["feature_patch_sha256"]=digest
+        reviewed=review(v)
+    with pytest.raises((PermissionError,subprocess.CalledProcessError)):
+        native.repair_lowdisk_source_proof(git,v,reviewed)
+
+
+def test_lowdisk_signed_scope_reuses_existing_action_and_preserves_configuration():
+    v,_,_=lowdisk_offer()
+    args=repair_args()
+    args["source_sha"]=v["candidate_sha"];args["rollback_sha"]=v["rollback_sha"]
+    args["evidence"].update(offer=v,offer_sha256=native._hash(v))
+    plan=native.repair_build_plan(**args)
+    scope=plan.scope();profile=native.repair_profile(plan)
+    assert scope["action"]==native.ACTION and scope["scope_schema_id"]==native.SCHEMA
+    assert scope["release_kind"]==native.REPAIR_LOWDISK_PROFILE and scope["target"]==native.CONTAINER
+    assert all(scope[k] is False for k in ("changes_authority","changes_policy_contents",
+        "changes_provider_credentials","changes_json_registry","changes_container_configuration"))
+    assert "structured Datto disk-alert and BackupIQ" in profile.impact and len(profile.impact)<=800
+    assert profile.expected_steps()[0]["arguments"]["scope_sha256"]==plan.digest
+    assert native.repair_admission(pins())==native.admission(pins())
+
+
+@pytest.mark.parametrize("outcome",["verified","rollback","expired_recovery"])
+def test_lowdisk_original_signed_claim_single_replace_and_exact_recovery(case,tmp_path,outcome):
+    v,_,_=lowdisk_offer()
+    args=repair_args();args["source_sha"]=v["candidate_sha"];args["rollback_sha"]=v["rollback_sha"]
+    args["evidence"].update(offer=v,offer_sha256=native._hash(v))
+    plan,decision,clock=signed_repair(case,tmp_path,native.repair_build_plan(**args))
+    host=RepairPrivateHost(tmp_path,plan)
+    if outcome=="rollback":
+        host.broken_readback=True
+        with pytest.raises(PermissionError):native.repair_transact(plan,host=host,decision=decision)
+        assert host.state=="original" and host.result=="ticket_core_rollback_verified"
+        assert host.effects.count("restore_original")==1
+    elif outcome=="expired_recovery":
+        with host.lock():
+            ref=decision.authorize(plan,boundary_pins=host.boundary_pins(),native_preflight=lambda _:True)
+            host.retain_intent(native.repair_retained_intent(plan,ref))
+            host.deploy(plan,ref)
+        clock[0]=NOW+timedelta(minutes=20)
+        assert native.repair_recover(host.row,host=host,decision=decision)["status"]=="verified"
+    else:
+        assert native.repair_transact(plan,host=host,decision=decision)["status"]=="verified"
+    assert host.effects.count("replace")==1
+
+
+def corrected_lowdisk_offer():
+    v, before, after=lowdisk_offer()
+    v.update(profile=native.REPAIR_LOWDISK_CORRECTED_PROFILE,schema_version="2.0",
+        patch_sha256=native.REPAIR_LOWDISK_CORRECTED_PATCH,
+        historical_projection_sha="8"*40,
+        historical_projection_ref="refs/heads/prep/lowdisk-historical-proof")
+    return v,before,after
+
+
+def test_corrected_lowdisk_offer_preserves_old_exact_profile():
+    old=lowdisk_offer()[0]
+    historical_fingerprint=native.repair_lowdisk_fingerprint(old)
+    assert c.validate_offer(old)==old
+    assert historical_fingerprint["schema_version"]=="1.0"
+    assert "historical_projection_sha" not in historical_fingerprint["reviewed_projection"]
+    v,_,_=corrected_lowdisk_offer()
+    assert c.validate_offer(v)==v
+    assert native.repair_artifact_paths(v["profile"])==native.REPAIR_LOWDISK_PATHS
+    with pytest.raises(PermissionError):
+        c.validate_offer({**v,"profile":native.REPAIR_LOWDISK_PROFILE})
+    fp=native.repair_lowdisk_corrected_fingerprint(v)
+    assert fp["candidate_tree"]==native.REPAIR_LOWDISK_CORRECTED_TREE
+    assert fp["reviewed_projection"]["historical_projection_tree"]==native.REPAIR_LOWDISK_TREE
+    assert fp["reviewed_projection"]["correction_accepted_sha"]==native.REPAIR_LOWDISK_CORRECTION_ACCEPTED
+    assert fp["production_authority"] is False
+
+
+def corrected_lowdisk_git_case(tmp_path,monkeypatch):
+    """Real synthetic Git history: historical source-only and corrected direct-parent refs."""
+    import subprocess,json
+    repo=tmp_path/"corrected-repo";repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],stderr=subprocess.PIPE)
+    git("init","-q");git("config","user.name","Synthetic Test");git("config","user.email","test@example.invalid")
+    def write(path,text):
+        file=repo/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text(text)
+    def commit(message):
+        git("add",".");git("commit","-q","-m",message)
+        return git("rev-parse","HEAD").decode().strip()
+    def digest(old,new):
+        return c.digest(git("diff","--binary","--full-index",old,new))
+    paths=native.REPAIR_LOWDISK_PATHS
+    for path in paths:write(path,"legacy\n")
+    rollback=commit("legacy exact Core")
+    git("checkout","-qb","prep/lowdisk-historical-proof")
+    for path in paths:write(path,"fixed first\n")
+    prior=commit("historical proof only")
+    git("checkout","-qb","prep/lowdisk-corrected-test",rollback)
+    for path in paths:write(path,"fixed first\n")
+    for path in native.REPAIR_ARTIFACT_WORKER_PATHS:write(path,"corrected volume\n")
+    candidate=commit("one corrected projection")
+    git("checkout","-qb","feature",prior)
+    parent1=prior
+    git("checkout","-qb","protected-baseline",rollback)
+    write("new-protected-only.txt","unrelated protected state\n")
+    parent2=commit("newer protected source")
+    git("checkout","-q","feature");git("merge","--no-ff","-m","merge protected baseline",parent2)
+    feature=git("rev-parse","HEAD").decode().strip()
+    git("checkout","-qb","main",feature)
+    write("new-recovery-only.txt","another accepted source\n")
+    correction_parent=commit("protected prior to correction")
+    git("checkout","-qb","correction",correction_parent)
+    for path in native.REPAIR_ARTIFACT_WORKER_PATHS:write(path,"corrected volume\n")
+    correction=commit("reviewed volume correction")
+    git("checkout","-q","main");git("merge","--no-ff","-m","accept correction",correction)
+    accepted=git("rev-parse","HEAD").decode().strip()
+    for key,value in (
+        ("REPAIR_LOWDISK_ROLLBACK",rollback),("REPAIR_LOWDISK_FEATURE",feature),
+        ("REPAIR_LOWDISK_FEATURE_PARENT1",parent1),("REPAIR_LOWDISK_FEATURE_PARENT2",parent2),
+        ("REPAIR_LOWDISK_TREE",git("rev-parse",prior+"^{tree}").decode().strip()),
+        ("REPAIR_LOWDISK_PATCH",digest(rollback,prior)),("REPAIR_LOWDISK_FEATURE_PATCH",digest(parent2,feature)),
+        ("REPAIR_LOWDISK_CORRECTED_TREE",git("rev-parse",candidate+"^{tree}").decode().strip()),
+        ("REPAIR_LOWDISK_CORRECTED_PATCH",digest(rollback,candidate)),
+        ("REPAIR_LOWDISK_CORRECTION",correction),("REPAIR_LOWDISK_CORRECTION_PARENT",correction_parent),
+        ("REPAIR_LOWDISK_CORRECTION_ACCEPTED",accepted),
+        ("REPAIR_LOWDISK_CORRECTION_FEATURE_PATCH",digest(correction_parent,correction)),
+        ("REPAIR_LOWDISK_CORRECTION_PROJECTION_PATCH",digest(prior,candidate))):
+        monkeypatch.setattr(native,key,value)
+    v,_,_=corrected_lowdisk_offer()
+    v.update(candidate_sha=candidate,projection_ref="refs/heads/prep/lowdisk-corrected-test",
+             historical_projection_sha=prior,historical_projection_ref="refs/heads/prep/lowdisk-historical-proof")
+    for path,row in v["files"].items():row.update(
+        before_sha256=c.digest(git("show",rollback+":"+path)),after_sha256=c.digest(git("show",candidate+":"+path)))
+    def review(value):
+        write(native.REPAIR_LOWDISK_CORRECTED_REVIEW,json.dumps(native.repair_lowdisk_corrected_fingerprint(value),sort_keys=True)+"\n")
+        return commit("protected exact corrected review")
+    reviewed=review(v);git("remote","add","origin",str(repo))
+    return v,reviewed,git,review
+
+
+def test_corrected_lowdisk_real_git_proves_both_reviewed_deltas(tmp_path,monkeypatch):
+    v,reviewed,git,_=corrected_lowdisk_git_case(tmp_path,monkeypatch)
+    assert native.repair_lowdisk_corrected_source_proof(git,v,reviewed)==v["files"]
+
+
+@pytest.mark.parametrize("fault",["historical_ref_moved","candidate_ref_moved","historical_wrong_parent",
+    "correction_wrong_parent","accepted_wrong_merge","correction_not_ancestor","wrong_final_patch",
+    "wrong_correction_changed_lines","wrong_before_blob","unreviewed_offer","wrong_historical_tree",
+    "wrong_corrected_tree"])
+def test_corrected_lowdisk_exact_proof_denials(tmp_path,monkeypatch,fault):
+    import subprocess
+    v,reviewed,git,review=corrected_lowdisk_git_case(tmp_path,monkeypatch)
+    if fault=="historical_ref_moved":
+        git("branch","-f","prep/lowdisk-historical-proof",v["rollback_sha"])
+    elif fault=="candidate_ref_moved":
+        git("branch","-f","prep/lowdisk-corrected-test",v["rollback_sha"])
+    elif fault=="historical_wrong_parent":
+        rev=git("commit-tree",native.REPAIR_LOWDISK_TREE,"-p",native.REPAIR_LOWDISK_FEATURE_PARENT2,
+                "-m","wrong historical parent").decode().strip()
+        v["historical_projection_sha"]=rev;git("branch","-f","prep/lowdisk-historical-proof",rev)
+        reviewed=review(v)
+    elif fault=="correction_wrong_parent":
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_CORRECTION_PARENT",native.REPAIR_LOWDISK_FEATURE_PARENT2)
+        reviewed=review(v)
+    elif fault=="accepted_wrong_merge":
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_CORRECTION_ACCEPTED",native.REPAIR_LOWDISK_FEATURE)
+        reviewed=review(v)
+    elif fault=="correction_not_ancestor":
+        git("checkout","-qb","not-accepted",native.REPAIR_LOWDISK_CORRECTION_PARENT)
+        reviewed=review(v)
+    elif fault=="wrong_final_patch":
+        v["patch_sha256"]="a"*64;monkeypatch.setattr(native,"REPAIR_LOWDISK_CORRECTED_PATCH",v["patch_sha256"])
+        reviewed=review(v)
+    elif fault=="wrong_correction_changed_lines":
+        prior_git=git
+        def git(*args):
+            out=prior_git(*args)
+            if args==("diff","--binary","--full-index",native.REPAIR_LOWDISK_CORRECTION_PARENT,native.REPAIR_LOWDISK_CORRECTION):
+                return out.replace(b"+corrected volume",b"+wrong changed line")
+            return out
+        modified=git("diff","--binary","--full-index",native.REPAIR_LOWDISK_CORRECTION_PARENT,native.REPAIR_LOWDISK_CORRECTION)
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_CORRECTION_FEATURE_PATCH",c.digest(modified))
+        reviewed=review(v)
+    elif fault=="wrong_before_blob":
+        v["files"][c.SOURCE]["before_sha256"]="a"*64;reviewed=review(v)
+    elif fault=="unreviewed_offer":
+        v["candidate_image"]="sha256:"+"d"*64
+    elif fault=="wrong_historical_tree":
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_TREE","a"*40);reviewed=review(v)
+    else:
+        monkeypatch.setattr(native,"REPAIR_LOWDISK_CORRECTED_TREE","a"*40);reviewed=review(v)
+    with pytest.raises((PermissionError,subprocess.CalledProcessError)):
+        native.repair_lowdisk_corrected_source_proof(git,v,reviewed)
+
+
+@pytest.mark.parametrize("outcome",["verified","rollback","expired_recovery"])
+def test_corrected_lowdisk_original_signed_action_single_replace_and_recovery(case,tmp_path,outcome):
+    v,_,_=corrected_lowdisk_offer()
+    args=repair_args();args["source_sha"]=v["candidate_sha"];args["rollback_sha"]=v["rollback_sha"]
+    args["evidence"].update(offer=v,offer_sha256=native._hash(v))
+    plan,decision,clock=signed_repair(case,tmp_path,native.repair_build_plan(**args))
+    assert plan.scope()["action"]==native.ACTION and plan.scope()["scope_schema_id"]==native.SCHEMA
+    assert plan.scope()["release_kind"]==native.REPAIR_LOWDISK_CORRECTED_PROFILE
+    assert native.repair_admission(pins())==native.admission(pins())
+    assert "affected volume" in native.repair_profile(plan).impact
+    host=RepairPrivateHost(tmp_path,plan)
+    if outcome=="rollback":
+        host.broken_readback=True
+        with pytest.raises(PermissionError):native.repair_transact(plan,host=host,decision=decision)
+        assert host.state=="original" and host.result=="ticket_core_rollback_verified"
+        assert host.effects.count("restore_original")==1
+    elif outcome=="expired_recovery":
+        with host.lock():
+            ref=decision.authorize(plan,boundary_pins=host.boundary_pins(),native_preflight=lambda _:True)
+            host.retain_intent(native.repair_retained_intent(plan,ref))
+            host.deploy(plan,ref)
+        clock[0]=NOW+timedelta(minutes=20)
+        assert native.repair_recover(host.row,host=host,decision=decision)["status"]=="verified"
+    else:
+        assert native.repair_transact(plan,host=host,decision=decision)["status"]=="verified"
+    assert host.effects.count("replace")==1

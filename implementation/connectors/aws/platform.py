@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import re
 from typing import Mapping
 
 from .service_catalog import AwsService, service_profile
@@ -23,15 +24,15 @@ class AwsCloudRequest:
     service: AwsService
     action: str
     account_id: str
-    organization_id: str
+    organization_id: str | None
     region: str | None = None
     mode: AwsOperationMode = AwsOperationMode.READ
     parameters: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
-        if len(self.account_id) != 12 or not self.account_id.isdigit():
+        if not re.fullmatch(r'[0-9]{12}', self.account_id):
             raise ValueError('AWS account_id must be exactly 12 digits')
-        if not self.organization_id.startswith('o-'):
+        if self.organization_id is not None and not re.fullmatch(r'o-[a-z0-9]{10,32}', self.organization_id):
             raise ValueError('AWS organization_id must begin with o-')
         if not self.action or not self.action.replace('_', '').isalnum():
             raise ValueError('AWS action contains invalid characters')
@@ -48,7 +49,7 @@ class GovernedAwsRequest:
     service: AwsService
     action: str
     account_id: str
-    organization_id: str
+    organization_id: str | None
     region: str | None
     mode: AwsOperationMode
     parameters: Mapping[str, object]
@@ -62,6 +63,9 @@ _ALLOWED_FOUNDATION_MODES = {
 
 def build_governed_request(request: AwsCloudRequest) -> GovernedAwsRequest:
     profile = service_profile(request.service)
+
+    if request.organization_id is None and request.service is AwsService.ORGANIZATIONS:
+        raise AwsRequestPolicyError('AWS Organizations discovery requires an explicit organization')
 
     if request.mode not in _ALLOWED_FOUNDATION_MODES:
         raise AwsRequestPolicyError('AWS foundation enables only read/recommend modes')
