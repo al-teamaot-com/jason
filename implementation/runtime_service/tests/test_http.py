@@ -27,7 +27,15 @@ def request_body():
             "kind": "conversation.turn",
             "request_id": "req-1",
             "correlation_id": "corr-1",
-            "text": "Who is logged into AOT-50282?",
+            "text": "",
+            "message_id": "teams-message-1",
+            "interaction": {
+                "kind": "approval.submit",
+                "approval_id": "planapproval-test-1",
+                "decision": "approve",
+                "selections": {},
+                "channel_response_id": "teams-message-1",
+            },
             "signature": "opaque",
         }
     ).encode()
@@ -47,7 +55,7 @@ def test_health_does_not_execute_ingress():
     assert ingress.requests == []
 
 
-def test_conversation_json_is_passed_unchanged_to_governed_ingress():
+def test_structured_card_is_passed_unchanged_to_governed_ingress():
     ingress = Ingress()
     body = request_body()
     response = RuntimeHttpApplication(ingress).dispatch(
@@ -212,3 +220,65 @@ def test_healthz_degrades_when_ticket_supervisor_is_stale():
     response = app.dispatch(method="GET", path="/healthz", headers={}, body=b"")
     assert response.status_code == 503
     assert response.body["ticket_worker"]["ticket_worker"] == "heartbeat_stale"
+
+
+def test_freeform_teams_chat_and_document_intake_rejected_before_ingress():
+    ingress = Ingress()
+    app = RuntimeHttpApplication(ingress)
+    for extra in ({}, {"documents": [{"name": "invoice.pdf"}]}, {"text": "buy this item"}):
+        payload = json.loads(request_body())
+        payload.pop("interaction")
+        payload.update(extra)
+        result = app.dispatch(
+            method="POST",
+            path="/v1/openclaw/teams/conversation",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(payload).encode(),
+        )
+        assert result.status_code == 400
+        assert result.body == {
+            "status": "rejected", "error_code": "teams_structured_interaction_only"
+        }
+    assert ingress.requests == []
+
+
+def test_unknown_structured_kind_is_rejected_by_existing_governed_ingress():
+    ingress = Ingress({"status": "rejected", "error_code": "invalid_conversation_contract"})
+    payload = json.loads(request_body())
+    payload["interaction"]["kind"] = "unreviewed.chat"
+    result = RuntimeHttpApplication(ingress).dispatch(
+        method="POST", path="/v1/openclaw/teams/conversation",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps(payload).encode(),
+    )
+    assert result.status_code == 400
+    assert ingress.requests == [payload]
+
+
+def test_malformed_interaction_is_never_forwarded_to_ingress():
+    ingress = Ingress()
+    for malformed in (None, "approval.submit", {}, {"kind": ""}):
+        payload = json.loads(request_body())
+        payload["interaction"] = malformed
+        result = RuntimeHttpApplication(ingress).dispatch(
+            method="POST", path="/v1/openclaw/teams/conversation",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(payload).encode(),
+        )
+        assert result.status_code == 400
+        assert result.body["error_code"] == "teams_structured_interaction_only"
+    assert ingress.requests == []
+
+
+def test_all_supported_signed_card_kinds_reach_existing_ingress_unchanged():
+    for kind in ("approval.submit", "procurement.submit", "hardware.billing.disposition"):
+        ingress = Ingress()
+        payload = json.loads(request_body())
+        payload["interaction"]["kind"] = kind
+        result = RuntimeHttpApplication(ingress).dispatch(
+            method="POST", path="/v1/openclaw/teams/conversation",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(payload).encode(),
+        )
+        assert result.status_code == 200
+        assert ingress.requests == [payload]
