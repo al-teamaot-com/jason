@@ -1506,12 +1506,58 @@ class RefreshHost(Host):
         need(verified == reference,"INITIAL_PREDECESSOR_ORIGINAL_TEAMS_CLAIM")
         return plan, reference, outcome
 
+    def _ticket_history_context(self):
+        fixed = self._installed_original_anchor()
+        pins, p = fixed.verify_anchor()
+        name = "tools/owner_objective_ticket_core_release.py"
+        need(name in pins["files_sha256"], "TICKET_HISTORY_HANDLER")
+        from tools import owner_objective_ticket_core_release as ticket
+        need(Path(ticket.__file__) == p.active_anchor() / name, "TICKET_HISTORY_ORIGIN")
+        _, store, ports = fixed.context(p, pins)
+        return ticket, pins, store, ports
+
+    def _verify_ticket_history(self, row, context):
+        """Authenticate a terminal Ticket Core transaction without replaying it."""
+        ticket, pins, store, ports = context
+        scope = row["scope"]
+        need(scope.get("scope_schema_id") == ticket.SCHEMA, "TICKET_HISTORY_SCHEMA")
+        if "release_kind" in scope:
+            need(scope["release_kind"] in ticket.REPAIR_ARTIFACT_PROFILES, "TICKET_HISTORY_KIND")
+            ticket.repair_admission(pins)
+            plan, ref = ticket.repair_restore_intent(row)
+            decision_type, host_type = ticket.SignedCoreRepairDecision, ticket.CoreRepairHost
+        else:
+            ticket.admission(pins)
+            plan, ref = ticket.restore_intent(row)
+            decision_type, host_type = ticket.SignedTicketCoreReleaseDecision, ticket.TicketCoreReleaseHost
+        need(plan.owner_policy == read(self.p.OWNER_POLICY, 0, 0o444)
+             and ticket.a.owner_from(plan.owner_policy).owner_oid == self.p.OWNER_OID,
+             "TICKET_HISTORY_OWNER")
+        folder = store._plan(ref["approval_id"])
+        need((folder / "root-plan.lock").is_file(), "TICKET_HISTORY_LOCK")
+        envelope = store._read(folder / "verified-decision.json")["signed_envelope"]
+        decision = decision_type(store=store, approval_id=ref["approval_id"],
+            signed_envelope=envelope, verify_ports=ports, clock=lambda: datetime.now(timezone.utc))
+        actual, outcome = decision.retained(plan)
+        need(actual == ref and outcome is not None, "TICKET_HISTORY_CLAIM")
+        path = self.p.LEDGER / (plan.digest + ".result.json")
+        need(path.is_file(), "TICKET_HISTORY_MISSING_RESULT")
+        raw = read(path, 0, 0o400)
+        terminal = host_type.validate_terminal_result(plan, ref, raw)
+        if terminal == "ticket_core_rollback_verified":
+            need(outcome["status"] == "verified_rolled_back"
+                 and outcome["native_result_sha256"] == self.p.hash_bytes(raw), "TICKET_HISTORY_ROLLBACK")
+        else:
+            need(terminal == "ticket_core_release_verified" and outcome == ticket.a.native_receipt(plan, ref),
+                 "TICKET_HISTORY_RESULT")
+
     def predecessor(self,observed,*,allow_emergency=False):
         p=self.p
         root_dir(p.LEDGER)
         config=json.loads(observed[p.CONFIG])
         matches=[]
         historical_policy_parent = None
+        ticket_context = None
         self._verified_initial_policy_lineage_hashes = {}
         for path in p.LEDGER.iterdir():
             match=re.fullmatch(r"([0-9a-f]{64}).intent.json",path.name)
@@ -1519,8 +1565,14 @@ class RefreshHost(Host):
             key=match.group(1)
             row=json.loads(read(path,0,0o400,maximum=16_000_000))
             scope=row["scope"]
-            need(row["owner_oid"]==p.OWNER_OID and row["scope_sha256"]==key
-                 and p.hash_bytes(p.canonical(scope))==key,"REFRESH_HISTORY")
+            need(row["scope_sha256"]==key and p.hash_bytes(p.canonical(scope))==key,"REFRESH_HISTORY")
+            if scope.get("action") == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER":
+                if ticket_context is None:
+                    ticket_context = self._ticket_history_context()
+                self._verify_ticket_history(row, ticket_context)
+                # A Ticket Core receipt can never establish the approval worker predecessor.
+                continue
+            need(row.get("owner_oid")==p.OWNER_OID,"REFRESH_HISTORY")
             authority_action = scope["action"] == "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY"
             initial_action = scope["action"] == p.INITIAL_ANCHOR_ACTION
             if (scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,p.ENROLLMENT_ACTION)

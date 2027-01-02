@@ -330,3 +330,112 @@ def test_root_production_registration_requires_exact_independent_admission(monke
     monkeypatch.setattr(worker, "anchor_call", lambda *args: {})
     with pytest.raises(PermissionError):
         worker.current_registration(cfg)
+
+
+def retain_refresh_history(tmp_path, monkeypatch, case, repair, rollback, fault):
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as install
+    if repair:
+        from test_owner_objective_ticket_core_repair_contract import signed_repair, scan_args
+        plan, decision, _ = signed_repair(case, tmp_path)
+    else:
+        plan, decision, _, _ = make_signed(case, tmp_path)
+    store = decision.store
+    ref, outcome = decision.retained(plan)
+    assert outcome is None
+    ledger = tmp_path / "ledger"
+    ledger.mkdir()
+    monkeypatch.setattr(p, "LEDGER", ledger)
+    monkeypatch.setattr(install, "root_dir", lambda path: None if path == ledger else pytest.fail("foreign directory"))
+    monkeypatch.setattr(install, "read", lambda path, *a, **kw:
+        plan.owner_policy if path == p.OWNER_POLICY else path.read_bytes())
+    row = (t.repair_retained_intent if repair else t.retained_intent)(plan, ref)
+    ev = plan.evidence
+    proof = dict(image_id=ev["candidate_image"], container_id="e"*64)
+    if repair:
+        args = scan_args()
+        args["owner_lock_inode"] = ev["owner_lock_inode"]
+        for who in ("before_owner", "after_owner"):
+            args[who]["lock_inode"] = ev["owner_lock_inode"]
+        proof.update(started_at=args["started_at"], observed_at=args["observed_at"],
+                     scan_readback=t.artifact.verify_live_scans(**args))
+    else:
+        proof.update(child_readback=dict(selection_bindings_sha256=ev["policy_state"]["selection_bindings_sha256"]),
+                     exclusive_owner=dict(container_id=proof["container_id"]))
+    admission = ev["journal_admission"]
+    result = dict(status="ticket_core_rollback_verified" if rollback else "ticket_core_release_verified",
+                  scope_sha256=plan.digest, teams_claim=dict(ref), readback=None if rollback else proof,
+                  journal_admission=dict(status="original_admission_restored", scope_sha256=plan.digest,
+                                         pin=admission["pin"], barriers=admission["barriers"]))
+    folder = store._plan(ref["approval_id"])
+    if fault != "pending":
+        if rollback:
+            store.complete_verified_rollback(approval_id=ref["approval_id"], step_index=0,
+                at=NOW + timedelta(seconds=1), native_proof=lambda claim: p.hash_bytes(p.canonical(result)))
+        else:
+            decision.complete(plan, native_readback=lambda r: t.a.native_receipt(plan, r))
+    if fault == "signature":
+        path = folder / "verified-decision.json"
+        d = json.loads(path.read_bytes())
+        d["signed_envelope"]["signature"] = "A"*88
+        path.write_bytes(p.canonical(d))
+    if fault == "claim":
+        row["teams_claim"]["claim_id"] = "0"*64
+    if fault == "readback":
+        proof["image_id"] = "sha256:" + "0"*64
+    if fault == "rollback_hash":
+        result["journal_admission"]["unexpected"] = True
+    if fault == "kind":
+        row["scope"]["release_kind"] = "foreign"
+    if fault == "file_hash":
+        row["scope"]["source_sha"] = "f"*40
+    if fault == "owner":
+        row["owner_oid"] = p.OWNER_OID
+    if fault == "result_claim":
+        result["teams_claim"]["claim_id"] = "0"*64
+    if fault == "lock":
+        (folder / "root-plan.lock").unlink()
+    key = plan.digest if fault == "file_hash" else p.hash_bytes(p.canonical(row["scope"]))
+    row["scope_sha256"] = key
+    (ledger / (key + ".intent.json")).write_bytes(p.canonical(row))
+    if fault != "missing":
+        (ledger / (key + ".result.json")).write_bytes(p.canonical(result))
+    host = install.RefreshHost(p, "a"*40, "b"*40)
+    monkeypatch.setattr(p, "active_anchor", lambda: Path(t.__file__).parents[1])
+    admitted = pins()
+    if fault == "pin":
+        del admitted["files_sha256"][t.IMPLEMENTATION]
+    if fault == "origin":
+        monkeypatch.setattr(p, "active_anchor", lambda: tmp_path)
+    fixed = SimpleNamespace(verify_anchor=lambda: (admitted, p),
+        context=lambda *a: ({}, store, decision.verify_ports))
+    monkeypatch.setattr(host, "_installed_original_anchor", lambda: fixed)
+    observed = {p.CONFIG: plan.native_config}
+    prior = dict(action=p.REFRESH_ACTION, source_sha=json.loads(plan.native_config)["source_sha"],
+                 files=[dict(path=str(p.CONFIG), after_sha256=p.hash_bytes(plan.native_config))])
+    digest = p.hash_bytes(p.canonical(prior))
+    if fault != "alone":
+        (ledger / (digest + ".intent.json")).write_bytes(p.canonical(dict(
+            scope=prior, scope_sha256=digest, owner_oid=p.OWNER_OID)))
+        (ledger / (digest + ".result.json")).write_bytes(p.canonical(dict(
+            scope_sha256=digest, status="refresh_verified")))
+    return host, observed, digest
+
+
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize("fault", [None, "rollback", "pending", "signature", "claim", "owner", "readback",
+                                   "kind", "pin", "origin", "file_hash", "missing", "rollback_hash", "result_claim", "lock", "alone"])
+def test_signed_history_only(tmp_path, monkeypatch, case, repair, fault):
+    host, observed, digest = retain_refresh_history(tmp_path, monkeypatch, case, repair,
+                                     fault in ("rollback", "rollback_hash"), fault)
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    before = snapshot()
+    if fault in (None, "rollback"):
+        assert host.predecessor(observed) == digest
+    else:
+        errors = {"pin": "TICKET_HISTORY_HANDLER", "origin": "TICKET_HISTORY_ORIGIN",
+                  "file_hash": "REFRESH_HISTORY", "alone": "REFRESH_EXACT_PREDECESSOR", "signature": "HISTORICAL_GATEWAY_SIGNATURE"}
+        with pytest.raises(PermissionError, match=errors.get(fault)):
+            host.predecessor(observed)
+    assert snapshot() == before
