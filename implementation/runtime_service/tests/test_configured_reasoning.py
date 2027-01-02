@@ -5,15 +5,29 @@ from unittest.mock import Mock
 import pytest
 
 from connectors.core.contracts import ConnectorTransportError
-from jason_runtime.configured_reasoning import ConfiguredReasoningClient
+from jason_runtime.configured_reasoning import ConfiguredReasoningClient, WeeklyAllowanceReservation
 from jason_runtime.support_repair_reasoning import (
     ReasoningDeferred, SupportRepairReasoningMaintenance, _request_id,
 )
 
 
 def config(path, backend="codex_subscription", enabled=True):
-    path.write_text(json.dumps({"enabled": enabled, "backend": backend,
-                                "retry_seconds": 60}))
+    value = {"enabled": enabled, "backend": backend, "retry_seconds": 60}
+    if backend == "codex_subscription":
+        value["weekly_budget"] = {"autonomous_percent": 30, "emergency_reserve_percent": 10}
+    path.write_text(json.dumps(value))
+
+
+def fake_reserver(clock):
+    def reserve(_client, _request, _budget):
+        now = int(clock())
+        return WeeklyAllowanceReservation(
+            observed_at=now, weekly_resets_at=now + 604800,
+            short_resets_at=now + 18000, daily_resets_at=now + 86400,
+            daily_autonomous_committed_bps=1, autonomous_committed_bps=1,
+            weekly_committed_bps=1, short_committed_bps=1,
+            request_weekly_bps=1, request_short_bps=1, included_only=True)
+    return reserve
 
 
 def test_configuration_switch_pause_resume_and_restart(tmp_path):
@@ -30,7 +44,8 @@ def test_configuration_switch_pause_resume_and_restart(tmp_path):
     clients = {"codex_subscription": subscription, "openai_api": api}
     def build():
         return ConfiguredReasoningClient(path, tmp_path / "pause", clients,
-                                         now=lambda: clock[0])
+                                         now=lambda: clock[0],
+                                         reserve_subscription=fake_reserver(lambda: clock[0]))
 
     with pytest.raises(ReasoningDeferred):
         build().complete()
@@ -39,7 +54,9 @@ def test_configuration_switch_pause_resume_and_restart(tmp_path):
     assert subscription.complete.call_count == 1
     api.complete.assert_not_called()
     config(path, "openai_api")
-    assert build().complete() == {"ok": "api"}
+    with pytest.raises(ReasoningDeferred):
+        build().complete()
+    api.complete.assert_not_called()
     config(path)
     clock[0] += 119
     with pytest.raises(ReasoningDeferred):
@@ -78,7 +95,8 @@ def test_existing_queue_remains_pending_then_resumes(tmp_path):
     fallback = Mock()
     route = ConfiguredReasoningClient(path, tmp_path / "pause",
                                       {"codex_subscription": subscription},
-                                      now=lambda: clock[0])
+                                      now=lambda: clock[0],
+                                      reserve_subscription=fake_reserver(lambda: clock[0]))
     spool = tmp_path / "spool"
     request = {"kind": "search_plan", "support_item": "SUPPORT-OPS-999",
                "title": "Fixture", "evidence": "Observed failure",
@@ -216,7 +234,9 @@ def test_composition_provisions_subscription_route_without_paid_fallback(tmp_pat
         "JASON_ENGINEERING_CODEX_AUTH_HOME": str(tmp_path / "auth"),
         "JASON_ENGINEERING_CODEX_SCRATCH": str(tmp_path / "scratch"),
     }
-    route = module.compose_engineering_reasoner(local, spool=tmp_path, environment=env)
+    import time
+    route = module.compose_engineering_reasoner(local, spool=tmp_path, environment=env,
+                                                reserve_subscription=fake_reserver(time.time))
     assert route.complete() == {"ok": True}
     assert route.completed_backend == "codex_subscription"
     local.complete.assert_not_called()
@@ -225,9 +245,8 @@ def test_composition_provisions_subscription_route_without_paid_fallback(tmp_pat
 
 
 @pytest.mark.parametrize("live_recovery", [False, pytest.param(
-    True, marks=pytest.mark.skipif(
-        __import__("os").environ.get("JASON_JAR_LIVE_RECOVERY_TEST") != "1",
-        reason="explicit subscription-backed fixture test only"),
+    True, marks=pytest.mark.skip(
+        reason="live recovery requires a trusted subscription reservation adapter"),
 )])
 def test_existing_worker_autonomously_recovers_validation_and_provider_pause(tmp_path, monkeypatch, live_recovery):
     """Exercise actual admission, durable spool, retry, tests, and PR boundary.
@@ -343,7 +362,8 @@ def test_existing_worker_autonomously_recovers_validation_and_provider_pause(tmp
         backend = live_client if live_recovery and model.complete.call_count == 3 else model
         route = ConfiguredReasoningClient(settings, spool / "pause",
                                           {"codex_subscription": backend, "openai_api": paid_api},
-                                          now=lambda: clock[0])
+                                          now=lambda: clock[0],
+                                          reserve_subscription=(None if live_recovery else fake_reserver(lambda: clock[0])))
         maint = SupportRepairReasoningMaintenance(
             structured_client=route, spool=spool, interval_seconds=1,
             now=lambda: datetime.fromtimestamp(clock[0], tz=timezone.utc))
@@ -368,3 +388,56 @@ def test_existing_worker_autonomously_recovers_validation_and_provider_pause(tmp
     assert len(list((spool / "reasoning" / "requests").glob("*.json"))) == 3
     assert len(list((spool / "reasoning" / "responses").glob("*.json"))) == 3
     assert git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("kind,model", [
+    ("search_plan", "qwen3.5:4b"), ("edit_plan", "qwen3.5:9b"),
+    ("acceptance_review", "qwen3.5:4b"),
+])
+def test_local_role_selection(tmp_path, monkeypatch, kind, model):
+    from jason_runtime import support_repair_reasoning as reasoning
+    from orchestrator.ollama_reasoning import OllamaStructuredJsonClient
+    from orchestrator.model_runtime_adapter import (
+        ModelRuntimeAdapter, ollama_extended_generation_schema,
+        validate_extended_local_result,
+    )
+    path = tmp_path / "config.json"
+    settings = {"enabled": True, "backend": "local", "retry_seconds": 60,
+                "role_models": {"search_plan": "qwen3.5:4b",
+                                "edit_plan": "qwen3.5:9b",
+                                "acceptance_review": "qwen3.5:4b"}}
+    path.write_text(json.dumps(settings))
+    local = ModelRuntimeAdapter(
+        OllamaStructuredJsonClient(Mock(), "qwen3.5:4b",
+                                   output_token_limit=4096, context_tokens=32768),
+        ollama_extended_generation_schema, validate_extended_local_result)
+    called = []
+    def complete(self, **kwargs):
+        called.append(self.model)
+        return {"fixture": True}
+    monkeypatch.setattr(ModelRuntimeAdapter, "complete", complete)
+    hosted = Mock()
+    route = ConfiguredReasoningClient(path, tmp_path / "pause",
+                                      {"local": local, "openai_api": hosted})
+    schemas = {"search_plan": reasoning._search_schema(),
+               "edit_plan": reasoning._local_edit_schema(),
+               "acceptance_review": reasoning._acceptance_schema()}
+    assert route.complete(schema=schemas[kind]) == {"fixture": True}
+    assert called == [model]
+    assert route.completed_client.model == model
+    assert route.completion_evidence()["configured_model"] == model
+    assert local.model == "qwen3.5:4b"
+    with pytest.raises(ReasoningDeferred):
+        route.complete(schema={})
+    assert route.completion_evidence() is None
+    settings["role_models"][kind] = "unapproved"
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ReasoningDeferred):
+        route.complete(schema=schemas[kind])
+    settings["role_models"][kind] = model
+    settings["backend"] = "openai_api"
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ReasoningDeferred):
+        route.complete(schema=schemas[kind])
+    assert called == [model]
+    hosted.complete.assert_not_called()
