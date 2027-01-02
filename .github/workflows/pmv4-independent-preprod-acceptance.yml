@@ -102,8 +102,7 @@ jobs:
           test "${GITHUB_REPOSITORY}" = "al-teamaot-com/jason"
           test ! -e /var/lib/jason/openclaw/autonomy-operational-work.sqlite3
 
-      - name: Build and retain disposable Core candidate (not a production offer)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Build disposable Core candidate (not a production offer)
         shell: bash
         run: |
           set -euo pipefail
@@ -116,14 +115,19 @@ jobs:
           docker run --rm --network none --entrypoint python \
             "jason-core-ci:$GITHUB_SHA" -c \
             'import importlib.util; assert importlib.util.find_spec("jason_runtime.ticket_worker_service") is not None'
-          docker save "jason-core-ci:$GITHUB_SHA" | gzip -n > ci-release-evidence/core/image.tar.gz
           docker image inspect --format '{{.Id}}' "jason-core-ci:$GITHUB_SHA" > ci-release-evidence/core/image-id.txt
           docker image inspect --format '{{.Id}}' jason-runtime:production > ci-release-evidence/core/dependency-image-id.txt
           printf '%s\n' "$GITHUB_SHA" > ci-release-evidence/core/source-sha.txt
           printf '%s\n' 'disposable-ci-only; not production acceptance or an offer' > ci-release-evidence/core/scope.txt
-          (cd ci-release-evidence/core && sha256sum image.tar.gz image-id.txt dependency-image-id.txt source-sha.txt scope.txt > SHA256SUMS)
-      - name: Retain candidate image and integrity evidence
+          (cd ci-release-evidence/core && sha256sum image-id.txt dependency-image-id.txt source-sha.txt scope.txt > SHA256SUMS)
+      - name: Export disposable Core candidate archive only on explicit dispatch
         if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save "jason-core-ci:$GITHUB_SHA" | gzip -n > ci-release-evidence/core/image.tar.gz
+          (cd ci-release-evidence/core && sha256sum image.tar.gz >> SHA256SUMS)
+      - name: Retain candidate build proof and any explicitly exported image
         uses: actions/upload-artifact@v4
         with:
           name: disposable-core-candidate-${{ github.sha }}
