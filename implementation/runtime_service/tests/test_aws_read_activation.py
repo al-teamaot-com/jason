@@ -284,3 +284,69 @@ def test_invoice_observe(setup, monkeypatch, case):
         assert calls == ["resolve", "helper", "sts", "invoice", {
             "Selector": {"ResourceType": "ACCOUNT_ID", "Value": ACCOUNT},
             "Filter": {"BillingPeriod": period, "ReceiverRole": "BUYER"}}]
+
+
+def invoice_config():
+    p = billing_profile()
+    return dict(account_id=ACCOUNT, role_arn=p.binding.role.role_arn,
+                profile_arn=p.profile_arn, trust_anchor_arn=p.trust_anchor_arn,
+                session_name=p.expected_session_name, certificate_sha256=p.worker_certificate_sha256,
+                helper_sha256=p.helper_sha256, client_id=CLIENT, policy_id=POLICY,
+                year=p.invoice_period[0], month=p.invoice_period[1],
+                profile_sha256=p.digest, openbao_url="http://openbao:8200")
+
+
+@pytest.mark.parametrize("changes", [
+    {"account_id": "999999999999"}, {"month": 8}, {"year": 9999}, {"month": True},
+    {"capabilities": ["aws.ec2.instances.list"]}, {"secret_id_path": "/tmp/untrusted"},
+    {"helper_sha256": "c"*64}, {"client_id": "different"}, {"policy_id": "unapproved"},
+    {"profile_sha256": "0"*64}, {"role_arn": f"arn:aws:iam::{ACCOUNT}:role/Other"},
+])
+def test_invoice_profile_binding(changes):
+    with pytest.raises((ValueError, PermissionError)):
+        a._invoice_profile({**invoice_config(), **changes})
+
+
+def test_fixed_mount_only_and_no_secret_read(tmp_path, monkeypatch):
+    config = tmp_path / "admission.json"
+    monkeypatch.setattr(a, "_ADMISSION_FILE", config)
+    monkeypatch.setattr(a, "_BROKER_DIR", tmp_path)
+    monkeypatch.setenv("JASON_AWS_READ_ENABLED", "true")
+    monkeypatch.setenv("AWS_PROFILE", "ignored")
+    doc = invoice_config()
+    url = doc["openbao_url"]
+    assert a.load_invoice_admission(url) is None
+    config.write_text(json.dumps(doc))
+    assert a.load_invoice_admission(url) is None  # writable file
+    checked = []
+    monkeypatch.setattr(a, "_readonly_file", lambda p, broker=False: checked.append((p, broker)))
+    assert a.load_invoice_admission("https://untrusted.invalid") is None
+    config.write_text('{"month": 7, ' + json.dumps(doc)[1:])
+    assert a.load_invoice_admission(url) is None
+    config.write_text(json.dumps(doc))
+    checked.clear()
+    from types import SimpleNamespace
+    monkeypatch.setattr(a.os, "statvfs", lambda p: SimpleNamespace(f_flag=a.os.ST_RDONLY))
+    def verify(pin):
+        assert pin == doc["helper_sha256"]
+        return a.os.open(a.os.devnull, a.os.O_RDONLY)
+    monkeypatch.setattr(a, "_open_verified_helper", verify)
+    admitted = a.load_invoice_admission(url)
+    assert admitted.profile == billing_profile()
+    assert checked == [(config, False), (tmp_path/"role_id", True), (tmp_path/"secret_id", True)]
+    assert admitted.role_id_path == tmp_path/"role_id" and admitted.secret_id_path == tmp_path/"secret_id"
+    assert not admitted.secret_id_path.exists()
+
+
+def test_serving_runtime_accepts_invoice_only(tmp_path, monkeypatch):
+    from jason_runtime import main
+    from test_composition import _settings
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(main, "autonomy_maintenance_enabled", lambda settings: False)
+    monkeypatch.setattr(a, "load_invoice_admission", lambda url: admission(billing_profile()))
+    seen = []
+    def capture(app, **kwargs):
+        seen.append({c.capability_name for c in app.capabilities.list_all()} & set(w.CAPABILITIES))
+    monkeypatch.setattr(main, "serve", capture)
+    main._run_hosted_runtime(settings)
+    assert seen == [{w.INVOICE_SUMMARY}]
